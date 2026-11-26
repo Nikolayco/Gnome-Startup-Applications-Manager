@@ -265,27 +265,45 @@ def unwrap_gsam_autostart_entries(autostart_dir=None, scripts_dir=None, preserve
 
 
 def _run_tray_helper_process():
-    """Isolated child process hosting Gtk 3.0 + AyatanaAppIndicator3 over D-Bus SNI
-    (works on both GNOME Wayland and X11) without conflicting with GTK 4 in main UI."""
+    """Isolated child process hosting Gtk 3.0 tray icon via AyatanaAppIndicator3,
+    AppIndicator3, or Linux Mint's built-in XApp.StatusIcon without conflicting
+    with GTK 4 in the main UI process."""
     try:
         import gi as _gi
         _gi.require_version("Gtk", "3.0")
         from gi.repository import Gtk as Gtk3, GLib as GLib3
-        try:
-            _gi.require_version("AyatanaAppIndicator3", "0.1")
-            from gi.repository import AyatanaAppIndicator3 as IndicatorMod
-        except ValueError:
-            _gi.require_version("AppIndicator3", "0.1")
-            from gi.repository import AppIndicator3 as IndicatorMod
     except Exception:
         return 2
 
-    indicator = IndicatorMod.Indicator.new(
-        "gnome-startup-manager-indicator",
-        APP_ICON,
-        IndicatorMod.IndicatorCategory.APPLICATION_STATUS,
-    )
-    indicator.set_status(IndicatorMod.IndicatorStatus.PASSIVE)
+    backend = None
+    indicator = None
+    xapp_icon = None
+
+    for mod_name in ("AyatanaAppIndicator3", "AppIndicator3"):
+        try:
+            _gi.require_version(mod_name, "0.1")
+            IndicatorMod = getattr(__import__("gi.repository", fromlist=[mod_name]), mod_name)
+            indicator = IndicatorMod.Indicator.new(
+                "gnome-startup-manager-indicator",
+                APP_ICON,
+                IndicatorMod.IndicatorCategory.APPLICATION_STATUS,
+            )
+            indicator.set_status(IndicatorMod.IndicatorStatus.PASSIVE)
+            backend = ("appindicator", IndicatorMod)
+            break
+        except Exception:
+            continue
+
+    if backend is None:
+        try:
+            _gi.require_version("XApp", "1.0")
+            from gi.repository import XApp
+            xapp_icon = XApp.StatusIcon()
+            xapp_icon.set_icon_name(APP_ICON)
+            xapp_icon.set_visible(False)
+            backend = ("xapp", XApp)
+        except Exception:
+            return 2
 
     def emit(payload):
         try:
@@ -293,6 +311,12 @@ def _run_tray_helper_process():
             sys.stdout.flush()
         except Exception:
             Gtk3.main_quit()
+
+    if xapp_icon is not None:
+        try:
+            xapp_icon.connect("activate", lambda *_a: emit({"event": "show"}))
+        except Exception:
+            pass
 
     def build_menu(labels, items):
         menu = Gtk3.Menu()
@@ -320,13 +344,20 @@ def _run_tray_helper_process():
         quit_item.connect("activate", lambda _w: emit({"event": "quit"}))
         menu.append(quit_item)
         menu.show_all()
-        indicator.set_menu(menu)
+        if backend[0] == "appindicator":
+            indicator.set_menu(menu)
+        else:
+            xapp_icon.set_secondary_menu(menu)
         return False
 
     def set_active(active):
-        indicator.set_status(
-            IndicatorMod.IndicatorStatus.ACTIVE if active else IndicatorMod.IndicatorStatus.PASSIVE
-        )
+        if backend[0] == "appindicator":
+            IndicatorMod = backend[1]
+            indicator.set_status(
+                IndicatorMod.IndicatorStatus.ACTIVE if active else IndicatorMod.IndicatorStatus.PASSIVE
+            )
+        else:
+            xapp_icon.set_visible(bool(active))
         return False
 
     def handle_msg(msg):
@@ -1001,29 +1032,267 @@ class AutostartApp:
         self.extra_keys = dict(extra_keys) if extra_keys else {}
 
 
+def is_cinnamon_dark_theme(desktop_env, gtk_theme_name):
+    """Return True when running on Cinnamon with a Dark Mint/GTK theme selected."""
+    de = (desktop_env or "").lower()
+    theme = (gtk_theme_name or "").lower()
+    return ("cinnamon" in de) and ("dark" in theme)
+
+
+def _has_tray_typelib(repo):
+    """Check GIRepository for AyatanaAppIndicator3, AppIndicator3, or Mint's XApp."""
+    if not hasattr(repo, "enumerate_versions"):
+        return False
+    for ns in ("AyatanaAppIndicator3", "AppIndicator3", "XApp"):
+        try:
+            if repo.enumerate_versions(ns):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 # ---------------------------------------------------------------------------
-# GTK 4 + Libadwaita (Adw 1) UI Layer
+# GTK 4 (+ Optional Libadwaita Adw 1) UI Layer with GTK 3 Missing-Pkg Dialog
 # ---------------------------------------------------------------------------
 
+def _show_missing_gtk4_bootstrap_dialog():
+    """If launched on a desktop (e.g. fresh Linux Mint Cinnamon) before gir1.2-gtk-4.0
+    is installed, offer one-click Polkit installation instead of crashing silently."""
+    sys.stderr.write(
+        "Missing GTK 4 Python bindings (gir1.2-gtk-4.0 / gir1.2-adw-1).\n"
+        "Install with: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1\n"
+    )
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return 1
+    try:
+        import gi as _gi
+        _gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk as Gtk3
+
+        install_cmd = None
+        if shutil.which("apt-get") and shutil.which("pkexec"):
+            install_cmd = ["pkexec", "apt-get", "install", "-y", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1", "gir1.2-ayatanaappindicator3-0.1"]
+        elif shutil.which("dnf") and shutil.which("pkexec"):
+            install_cmd = ["pkexec", "dnf", "install", "-y", "python3-gobject", "gtk4", "libadwaita"]
+        elif shutil.which("pacman") and shutil.which("pkexec"):
+            install_cmd = ["pkexec", "pacman", "-S", "--noconfirm", "python-gobject", "gtk4", "libadwaita"]
+
+        dlg = Gtk3.MessageDialog(
+            flags=0,
+            message_type=Gtk3.MessageType.INFO if install_cmd else Gtk3.MessageType.ERROR,
+            buttons=Gtk3.ButtonsType.OK_CANCEL if install_cmd else Gtk3.ButtonsType.OK,
+            text=_("Başlangıç Uygulamaları Yöneticisi"),
+        )
+        dlg.format_secondary_text(
+            _("Eksik sistem kütüphaneleri algılandı (gir1.2-gtk-4.0, gir1.2-adw-1).\nŞimdi otomatik kurmak için Tamam'a tıklayın.")
+            + "\n\nsudo apt install gir1.2-gtk-4.0 gir1.2-adw-1"
+        )
+        resp = dlg.run()
+        dlg.destroy()
+        if install_cmd and resp == Gtk3.ResponseType.OK:
+            rc = subprocess.run(install_cmd).returncode
+            if rc == 0:
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+    except Exception:
+        pass
+    return 1
+
+
 import gi
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+try:
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+except (ValueError, ImportError):
+    if __name__ == "__main__":
+        sys.exit(_show_missing_gtk4_bootstrap_dialog())
+    raise
+
+ADW_AVAILABLE = False
+Adw = None
+if os.environ.get("GSAM_FORCE_NO_ADW") != "1":
+    try:
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw as _Adw
+        if hasattr(_Adw, "Application") and hasattr(_Adw, "ApplicationWindow"):
+            Adw = _Adw
+            ADW_AVAILABLE = True
+    except (ValueError, ImportError):
+        ADW_AVAILABLE = False
+        Adw = None
+
+_BaseApplication = Adw.Application if ADW_AVAILABLE else Gtk.Application
+_BaseAppWindow = Adw.ApplicationWindow if ADW_AVAILABLE else Gtk.ApplicationWindow
+
+
+class _CompatActionRow(Gtk.ListBoxRow):
+    """Pure-GTK4 drop-in replacement for Adw.ActionRow when gir1.2-adw-1 is absent."""
+
+    def __init__(self, title="", subtitle=""):
+        super().__init__()
+        self.set_activatable(False)
+        self._act_widget = None
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hbox.set_margin_top(10)
+        hbox.set_margin_bottom(10)
+        hbox.set_margin_start(12)
+        hbox.set_margin_end(12)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vbox.set_hexpand(True)
+        vbox.set_valign(Gtk.Align.CENTER)
+        self._lbl_title = Gtk.Label(label=title, xalign=0, wrap=True)
+        self._lbl_title.add_css_class("heading")
+        vbox.append(self._lbl_title)
+        self._lbl_sub = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+        self._lbl_sub.add_css_class("dim-label")
+        self._lbl_sub.add_css_class("caption")
+        self._lbl_sub.set_visible(bool(subtitle))
+        vbox.append(self._lbl_sub)
+        hbox.append(vbox)
+
+        self._suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._suffix_box.set_valign(Gtk.Align.CENTER)
+        hbox.append(self._suffix_box)
+        self.set_child(hbox)
+
+    def add_suffix(self, widget):
+        self._suffix_box.append(widget)
+
+    def set_activatable_widget(self, widget):
+        self._act_widget = widget
+
+
+class _CompatPreferencesGroup(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._lbl = Gtk.Label(xalign=0)
+        self._lbl.add_css_class("gsam-section-header")
+        self._lbl.set_visible(False)
+        self.append(self._lbl)
+        self._lb = Gtk.ListBox()
+        self._lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._lb.add_css_class("boxed-list")
+        self.append(self._lb)
+
+    def set_title(self, title):
+        self._lbl.set_text(title or "")
+        self._lbl.set_visible(bool(title))
+
+    def add(self, row):
+        self._lb.append(row)
+
+
+class _CompatPreferencesPage(Gtk.ScrolledWindow):
+    def __init__(self):
+        super().__init__()
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.set_vexpand(True)
+        self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        self._box.set_margin_top(20)
+        self._box.set_margin_bottom(20)
+        self._box.set_margin_start(24)
+        self._box.set_margin_end(24)
+        self.set_child(self._box)
+
+    def add(self, group):
+        self._box.append(group)
+
+
+class _CompatToastOverlay(Gtk.Overlay):
+    def __init__(self):
+        super().__init__()
+        self._rev = Gtk.Revealer()
+        self._rev.set_valign(Gtk.Align.END)
+        self._rev.set_halign(Gtk.Align.CENTER)
+        self._rev.set_margin_bottom(18)
+        self._lbl = Gtk.Label()
+        self._lbl.add_css_class("gsam-pill")
+        self._rev.set_child(self._lbl)
+        self.add_overlay(self._rev)
+        self._hide_id = None
+
+    def show_message(self, message):
+        self._lbl.set_text(message)
+        self._rev.set_reveal_child(True)
+        if self._hide_id:
+            GLib.source_remove(self._hide_id)
+
+        def _hide():
+            self._rev.set_reveal_child(False)
+            self._hide_id = None
+            return False
+
+        self._hide_id = GLib.timeout_add(2500, _hide)
+
+
+def _make_prefs_page():
+    return Adw.PreferencesPage() if ADW_AVAILABLE else _CompatPreferencesPage()
+
+
+def _make_prefs_group(title=""):
+    grp = Adw.PreferencesGroup() if ADW_AVAILABLE else _CompatPreferencesGroup()
+    if title:
+        grp.set_title(title)
+    return grp
+
+
+def _make_action_row(title="", subtitle=""):
+    if ADW_AVAILABLE:
+        row = Adw.ActionRow()
+        row.set_title(title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        return row
+    return _CompatActionRow(title=title, subtitle=subtitle)
+
+
+def _make_icon_label_button(icon_name, label_text):
+    btn = Gtk.Button()
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.append(Gtk.Image.new_from_icon_name(icon_name))
+    box.append(Gtk.Label(label=label_text))
+    btn.set_child(box)
+    return btn
+
+
+def _sync_desktop_color_scheme():
+    """Synchronize dark/light mode on Linux Mint Cinnamon (Mint-Y-Dark, etc.)
+    where the GNOME 42 color-scheme portal may not be populated."""
+    try:
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+        theme_name = ""
+        schema_src = Gio.SettingsSchemaSource.get_default()
+        if schema_src is not None and "cinnamon" in desktop.lower():
+            schema = schema_src.lookup("org.cinnamon.desktop.interface", True)
+            if schema is not None:
+                theme_name = Gio.Settings.new("org.cinnamon.desktop.interface").get_string("gtk-theme")
+        if not theme_name:
+            gtk_settings = Gtk.Settings.get_default()
+            if gtk_settings is not None:
+                theme_name = gtk_settings.get_property("gtk-theme-name") or ""
+
+        if is_cinnamon_dark_theme(desktop, theme_name):
+            if ADW_AVAILABLE and hasattr(Adw, "StyleManager"):
+                Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+            else:
+                gtk_settings = Gtk.Settings.get_default()
+                if gtk_settings is not None:
+                    gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+    except Exception:
+        pass
 
 
 def is_appindicator_available():
-    """Check whether AyatanaAppIndicator3 / AppIndicator3 typelib exists on the system
-    without loading libgtk-3 into the GTK 4 process."""
+    """Check whether AyatanaAppIndicator3, AppIndicator3, or Linux Mint XApp
+    typelib exists without loading libgtk-3 into the GTK 4 process."""
     for gir_ver in ("2.0", "3.0"):
         try:
             gi.require_version("GIRepository", gir_ver)
             from gi.repository import GIRepository
             repo_cls = GIRepository.Repository
             repo = repo_cls.dup_default() if hasattr(repo_cls, "dup_default") else repo_cls.get_default()
-            if hasattr(repo, "enumerate_versions"):
-                if repo.enumerate_versions("AyatanaAppIndicator3") or repo.enumerate_versions("AppIndicator3"):
-                    return True
-                return False
+            return _has_tray_typelib(repo)
         except Exception:
             continue
     return False
@@ -1082,7 +1351,10 @@ def _ensure_css():
     if hasattr(provider, "load_from_string"):
         provider.load_from_string(_APP_CSS)
     else:
-        provider.load_from_data(_APP_CSS.encode("utf-8"))
+        try:
+            provider.load_from_data(_APP_CSS.encode("utf-8"))
+        except TypeError:
+            provider.load_from_data(_APP_CSS, -1)
     Gtk.StyleContext.add_provider_for_display(
         display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
@@ -1393,12 +1665,66 @@ class CommandSourceEditor:
         _pick_file_dialog(self.parent_window, _("Çalıştırılacak Dosyayı Seçin"), _picked)
 
 
-def show_error_dialog(parent, heading, body):
-    dlg = Adw.MessageDialog.new(parent, heading, body)
-    dlg.add_response("ok", _("Tamam"))
-    dlg.set_default_response("ok")
-    dlg.set_close_response("ok")
+def present_confirm_dialog(parent, heading, body="", responses=None, on_response=None):
+    """Universal GTK 4 modal confirmation/alert dialog compatible with Linux Mint 21
+    (GTK 4.6 / Libadwaita 1.1), Mint 22, GNOME 42-48, and pure GTK 4 without Adw."""
+    if responses is None:
+        responses = [("ok", _("Tamam"), False)]
+
+    dlg = Gtk.Window(title=heading, transient_for=parent, modal=True, resizable=False)
+    dlg.set_default_size(420, -1)
+
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    vbox.set_margin_top(22)
+    vbox.set_margin_bottom(18)
+    vbox.set_margin_start(22)
+    vbox.set_margin_end(22)
+
+    lbl_h = Gtk.Label(label=heading, wrap=True, xalign=0)
+    lbl_h.add_css_class("title-3")
+    lbl_h.set_max_width_chars(46)
+    vbox.append(lbl_h)
+
+    if body:
+        lbl_b = Gtk.Label(label=body, wrap=True, xalign=0)
+        lbl_b.add_css_class("dim-label")
+        lbl_b.set_max_width_chars(50)
+        vbox.append(lbl_b)
+
+    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_box.set_halign(Gtk.Align.END)
+    btn_box.set_margin_top(6)
+
+    def _finish(resp_id):
+        dlg.close()
+        if on_response is not None:
+            on_response(resp_id)
+
+    for resp_id, label, is_destructive in responses:
+        btn = Gtk.Button(label=label)
+        if is_destructive:
+            btn.add_css_class("destructive-action")
+        elif len(responses) == 1:
+            btn.add_css_class("suggested-action")
+        btn.connect("clicked", lambda _b, rid=resp_id: _finish(rid))
+        btn_box.append(btn)
+
+    key_ctrl = Gtk.EventControllerKey.new()
+    close_resp = responses[0][0]
+    key_ctrl.connect(
+        "key-pressed",
+        lambda _c, kv, _kc, _st: (_finish(close_resp), True)[1] if Gdk.keyval_name(kv) == "Escape" else False,
+    )
+    dlg.add_controller(key_ctrl)
+
+    vbox.append(btn_box)
+    dlg.set_child(vbox)
     dlg.present()
+    return dlg
+
+
+def show_error_dialog(parent, heading, body):
+    return present_confirm_dialog(parent, heading, body, responses=[("ok", _("Tamam"), False)])
 
 
 class AppDialog(Gtk.Window):
@@ -1408,10 +1734,8 @@ class AppDialog(Gtk.Window):
         self.on_save_cb = on_save
         self.original_icon = app.icon if app else "application-x-executable"
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        hb = Adw.HeaderBar()
-        hb.set_show_end_title_buttons(False)
-        hb.set_show_start_title_buttons(False)
+        hb = Gtk.HeaderBar()
+        hb.set_show_title_buttons(False)
 
         btn_cancel = Gtk.Button(label=_("İptal"))
         btn_cancel.connect("clicked", lambda _w: self.close())
@@ -1421,7 +1745,7 @@ class AppDialog(Gtk.Window):
         btn_save.add_css_class("suggested-action")
         btn_save.connect("clicked", self._on_save_clicked)
         hb.pack_end(btn_save)
-        root.append(hb)
+        self.set_titlebar(hb)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         body.set_margin_top(18)
@@ -1496,8 +1820,7 @@ class AppDialog(Gtk.Window):
         )
         grid.attach(self.cmd_source.widget, 1, 4, 1, 1)
 
-        root.append(body)
-        self.set_child(root)
+        self.set_child(body)
 
         if app:
             self.entry_name.set_text(app.name)
@@ -1567,10 +1890,8 @@ class ScheduleDialog(Gtk.Window):
         self.set_default_size(680, 560)
         self.on_save_cb = on_save
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        hb = Adw.HeaderBar()
-        hb.set_show_end_title_buttons(False)
-        hb.set_show_start_title_buttons(False)
+        hb = Gtk.HeaderBar()
+        hb.set_show_title_buttons(False)
 
         btn_cancel = Gtk.Button(label=_("İptal"))
         btn_cancel.connect("clicked", lambda _w: self.close())
@@ -1580,7 +1901,7 @@ class ScheduleDialog(Gtk.Window):
         btn_save.add_css_class("suggested-action")
         btn_save.connect("clicked", self._on_save_clicked)
         hb.pack_end(btn_save)
-        root.append(hb)
+        self.set_titlebar(hb)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         body.set_margin_top(18)
@@ -1716,8 +2037,7 @@ class ScheduleDialog(Gtk.Window):
         grid.attach(self.stack, 1, 4, 1, 1)
         self.combo_type.connect("changed", lambda c: self.stack.set_visible_child_name(c.get_active_id() or "interval"))
 
-        root.append(body)
-        self.set_child(root)
+        self.set_child(body)
 
         if task:
             self.entry_name.set_text(task["name"])
@@ -2025,13 +2345,14 @@ class ScheduledTaskRow(Gtk.ListBoxRow):
         self.lbl_next.set_text(text)
 
 
-class AutostartManager(Adw.ApplicationWindow):
+class AutostartManager(_BaseAppWindow):
     def __init__(self, application=None, start_in_tray=False):
         kwargs = {"title": _("Başlangıç Uygulamaları Yöneticisi")}
         if application is not None:
             kwargs["application"] = application
         super().__init__(**kwargs)
         _ensure_css()
+        _sync_desktop_color_scheme()
 
         self.set_icon_name(APP_ICON)
         self.start_in_tray = start_in_tray
@@ -2077,15 +2398,26 @@ class AutostartManager(Adw.ApplicationWindow):
         os.chmod(runner_path, 0o755)
 
     def _build_ui(self):
-        root_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-
-        self.header = Adw.HeaderBar()
-        self.header.set_title_widget(
-            Adw.WindowTitle.new(
-                _("Başlangıç Uygulamaları Yöneticisi"),
-                _("Sistem ve Kullanıcı uygulamalarını yönetin"),
+        if ADW_AVAILABLE:
+            self.header = Adw.HeaderBar()
+            self.header.set_title_widget(
+                Adw.WindowTitle.new(
+                    _("Başlangıç Uygulamaları Yöneticisi"),
+                    _("Sistem ve Kullanıcı uygulamalarını yönetin"),
+                )
             )
-        )
+        else:
+            self.header = Gtk.HeaderBar()
+            title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            title_box.set_valign(Gtk.Align.CENTER)
+            t_lbl = Gtk.Label(label=_("Başlangıç Uygulamaları Yöneticisi"))
+            t_lbl.add_css_class("heading")
+            s_lbl = Gtk.Label(label=_("Sistem ve Kullanıcı uygulamalarını yönetin"))
+            s_lbl.add_css_class("dim-label")
+            s_lbl.add_css_class("caption")
+            title_box.append(t_lbl)
+            title_box.append(s_lbl)
+            self.header.set_title_widget(title_box)
 
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text(_("Uygulama Ara..."))
@@ -2135,9 +2467,7 @@ class AutostartManager(Adw.ApplicationWindow):
         self.btn_add.connect("clicked", self.on_add_clicked)
         self.header.pack_end(self.btn_add)
 
-        root_vbox.append(self.header)
-
-        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay = Adw.ToastOverlay() if ADW_AVAILABLE else _CompatToastOverlay()
         self.toast_overlay.set_vexpand(True)
 
         hbox_main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -2158,8 +2488,14 @@ class AutostartManager(Adw.ApplicationWindow):
         hbox_main.append(self.stack)
 
         self.toast_overlay.set_child(hbox_main)
-        root_vbox.append(self.toast_overlay)
-        self.set_content(root_vbox)
+        if ADW_AVAILABLE:
+            root_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            root_vbox.append(self.header)
+            root_vbox.append(self.toast_overlay)
+            self.set_content(root_vbox)
+        else:
+            self.set_titlebar(self.header)
+            self.set_child(self.toast_overlay)
 
         self._build_apps_page()
         self._build_scheduler_page()
@@ -2290,11 +2626,16 @@ class AutostartManager(Adw.ApplicationWindow):
             scroll_sched.set_child(self.listbox_sched)
             self.page_sched.append(scroll_sched)
         else:
-            status_page = Adw.StatusPage()
-            status_page.set_icon_name("dialog-warning-symbolic")
-            status_page.set_title(_("Zamanlayıcı"))
-            status_page.set_description(_("Sisteminizde systemd bulunamadığı için zamanlayıcı kullanılamıyor."))
-            self.page_sched.append(status_page)
+            if ADW_AVAILABLE and hasattr(Adw, "StatusPage"):
+                status_page = Adw.StatusPage()
+                status_page.set_icon_name("dialog-warning-symbolic")
+                status_page.set_title(_("Zamanlayıcı"))
+                status_page.set_description(_("Sisteminizde systemd bulunamadığı için zamanlayıcı kullanılamıyor."))
+                self.page_sched.append(status_page)
+            else:
+                lbl_nosys = Gtk.Label(label=_("Sisteminizde systemd bulunamadığı için zamanlayıcı kullanılamıyor."), wrap=True)
+                lbl_nosys.set_vexpand(True)
+                self.page_sched.append(lbl_nosys)
 
         self.stack.add_titled(self.page_sched, "page_sched", _("Zamanlayıcı"))
 
@@ -2312,11 +2653,11 @@ class AutostartManager(Adw.ApplicationWindow):
         self.logs_dropdown.connect("notify::selected", lambda *_a: self.refresh_selected_log())
         bar.append(self.logs_dropdown)
 
-        btn_refresh_log = Gtk.Button(icon_name="view-refresh-symbolic", label=_("Yenile"))
+        btn_refresh_log = _make_icon_label_button("view-refresh-symbolic", _("Yenile"))
         btn_refresh_log.connect("clicked", lambda _w: self.refresh_selected_log())
         bar.append(btn_refresh_log)
 
-        btn_clear_log = Gtk.Button(icon_name="edit-clear-all-symbolic", label=_("Kaydı Temizle"))
+        btn_clear_log = _make_icon_label_button("edit-clear-all-symbolic", _("Kaydı Temizle"))
         btn_clear_log.add_css_class("destructive-action")
         btn_clear_log.connect("clicked", self.on_clear_selected_log)
         bar.append(btn_clear_log)
@@ -2340,12 +2681,11 @@ class AutostartManager(Adw.ApplicationWindow):
         self.stack.add_titled(self.page_logs, "page_logs", _("Kayıtlar"))
 
     def _build_settings_page(self):
-        prefs_page = Adw.PreferencesPage()
-        grp_gen = Adw.PreferencesGroup()
-        grp_gen.set_title(_("Ayarlar"))
+        prefs_page = _make_prefs_page()
+        grp_gen = _make_prefs_group(_("Ayarlar"))
 
         # 1. Refresh interval
-        row_int = Adw.ActionRow(title=_("Durum Tarama Sıklığı (Saniye):"))
+        row_int = _make_action_row(title=_("Durum Tarama Sıklığı (Saniye):"))
         spin_int = Gtk.SpinButton.new_with_range(1, 30, 1)
         spin_int.set_valign(Gtk.Align.CENTER)
         spin_int.set_value(self.config["refresh_interval"])
@@ -2354,7 +2694,7 @@ class AutostartManager(Adw.ApplicationWindow):
         grp_gen.add(row_int)
 
         # 2. Always show in tray
-        row_tray = Adw.ActionRow(title=_("Sistem Çekmecesinde (Tray) Her Zaman Göster:"))
+        row_tray = _make_action_row(title=_("Sistem Çekmecesinde (Tray) Her Zaman Göster:"))
         self.sw_tray = Gtk.Switch()
         self.sw_tray.set_valign(Gtk.Align.CENTER)
         self.sw_tray.set_active(self.config["tray_always_visible"])
@@ -2365,7 +2705,7 @@ class AutostartManager(Adw.ApplicationWindow):
         grp_gen.add(row_tray)
 
         # 3. Start minimized in tray at login
-        row_tray_login = Adw.ActionRow(title=_("Oturum Açılışında Çekmecede (Tray) Başlat:"))
+        row_tray_login = _make_action_row(title=_("Oturum Açılışında Çekmecede (Tray) Başlat:"))
         self.sw_tray_login = Gtk.Switch()
         self.sw_tray_login.set_valign(Gtk.Align.CENTER)
         self.sw_tray_login.set_active(is_tray_autostart_enabled())
@@ -2376,7 +2716,7 @@ class AutostartManager(Adw.ApplicationWindow):
         grp_gen.add(row_tray_login)
 
         # 4. Show system apps
-        row_sys = Adw.ActionRow(title=_("Sistem Uygulamalarını (Alt Liste) Göster:"))
+        row_sys = _make_action_row(title=_("Sistem Uygulamalarını (Alt Liste) Göster:"))
         sw_show_sys = Gtk.Switch()
         sw_show_sys.set_valign(Gtk.Align.CENTER)
         sw_show_sys.set_active(self.config.get("show_sys_apps", True))
@@ -2386,7 +2726,7 @@ class AutostartManager(Adw.ApplicationWindow):
         grp_gen.add(row_sys)
 
         # 5. Reset window size
-        row_reset = Adw.ActionRow(title=_("Pencere Boyutu ve Pozisyonu:"))
+        row_reset = _make_action_row(title=_("Pencere Boyutu ve Pozisyonu:"))
         btn_reset = Gtk.Button(label=_("Varsayılan Boyuta Dön"))
         btn_reset.set_valign(Gtk.Align.CENTER)
         btn_reset.connect("clicked", self.on_reset_size_clicked)
@@ -2396,9 +2736,9 @@ class AutostartManager(Adw.ApplicationWindow):
         prefs_page.add(grp_gen)
 
         if shutil.which("loginctl"):
-            grp_linger = Adw.PreferencesGroup()
+            grp_linger = _make_prefs_group()
             linger_title = re.sub(r"</?b>", "", _("<b>Gelişmiş Arka Plan İzni (Lingering)</b>"))
-            row_linger = Adw.ActionRow(
+            row_linger = _make_action_row(
                 title=linger_title,
                 subtitle=_("Bilgisayar açıldığında, siz henüz şifre girip oturum açmasanız bile\nzamanlanmış görevlerin (Sistem Açılışında - Boot) çalışabilmesi için gereklidir."),
             )
@@ -2414,9 +2754,8 @@ class AutostartManager(Adw.ApplicationWindow):
         self.stack.add_titled(prefs_page, "page_settings", _("Ayarlar"))
 
     def _build_shortcuts_page(self):
-        prefs_page = Adw.PreferencesPage()
-        grp = Adw.PreferencesGroup()
-        grp.set_title(re.sub(r"</?b>", "", _("<b>Klavye Kısayolları</b>")))
+        prefs_page = _make_prefs_page()
+        grp = _make_prefs_group(re.sub(r"</?b>", "", _("<b>Klavye Kısayolları</b>")))
 
         shortcuts_list = [
             ("Ctrl + N", _("Yeni başlangıç uygulaması ekle")),
@@ -2429,7 +2768,7 @@ class AutostartManager(Adw.ApplicationWindow):
             ("Delete", _("Seçili uygulamayı sil")),
         ]
         for key, desc in shortcuts_list:
-            row = Adw.ActionRow(title=desc)
+            row = _make_action_row(title=desc)
             badge = Gtk.Label(label=key)
             badge.add_css_class("gsam-pill")
             badge.set_valign(Gtk.Align.CENTER)
@@ -2476,7 +2815,10 @@ class AutostartManager(Adw.ApplicationWindow):
 
     def show_toast(self, message):
         if hasattr(self, "toast_overlay"):
-            self.toast_overlay.add_toast(Adw.Toast.new(message))
+            if ADW_AVAILABLE and hasattr(self.toast_overlay, "add_toast"):
+                self.toast_overlay.add_toast(Adw.Toast.new(message))
+            elif hasattr(self.toast_overlay, "show_message"):
+                self.toast_overlay.show_message(message)
 
     # -----------------------------------------------------------------------
     # HeaderBar / Stack / Settings State
@@ -2821,6 +3163,9 @@ class AutostartManager(Adw.ApplicationWindow):
                         out_lines.append(f"X-GNOME-Autostart-enabled={en_str}\n")
                         wrote_enabled = True
                     continue
+                if low.startswith("x-cinnamon-autostart-enabled="):
+                    out_lines.append(f"X-Cinnamon-Autostart-enabled={en_str}\n")
+                    continue
             out_lines.append(line)
 
         if saw_desktop_entry and in_desktop_entry:
@@ -2888,7 +3233,7 @@ class AutostartManager(Adw.ApplicationWindow):
                                 localized_comment = val
                     elif key_s == "Icon":
                         icon = val.strip() or "application-x-executable"
-                    elif key_s == "X-GNOME-Autostart-Delay":
+                    elif key_s in ("X-GNOME-Autostart-Delay", "X-Cinnamon-Autostart-Delay"):
                         try:
                             delay = int(val.strip())
                         except ValueError:
@@ -2896,7 +3241,8 @@ class AutostartManager(Adw.ApplicationWindow):
                     elif low_key == "terminal" and val.strip().lower() == "true":
                         terminal = True
                     elif (low_key == "hidden" and val.strip().lower() == "true") or (
-                        low_key == "x-gnome-autostart-enabled" and val.strip().lower() == "false"
+                        low_key in ("x-gnome-autostart-enabled", "x-cinnamon-autostart-enabled")
+                        and val.strip().lower() == "false"
                     ):
                         hidden = True
                     elif key_s == "X-GSAM-Cmd":
@@ -3428,18 +3774,7 @@ class AutostartManager(Adw.ApplicationWindow):
             user_override = os.path.join(AUTOSTART_DIR, app.filename)
             sys_file = os.path.join(SYS_AUTOSTART_DIR, app.filename)
             if os.path.exists(user_override) and os.path.exists(sys_file):
-                dlg = Adw.MessageDialog.new(
-                    self,
-                    _("Bu öğeyi silmek istediğinize emin misiniz?"),
-                    app.name,
-                )
-                dlg.add_response("cancel", _("İptal"))
-                dlg.add_response("reset", _("Kullanıcı Ayarını Sıfırla"))
-                dlg.add_response("root_del", _("Sistemden Sil (Root)"))
-                dlg.set_response_appearance("root_del", Adw.ResponseAppearance.DESTRUCTIVE)
-                dlg.set_close_response("cancel")
-
-                def _on_sys_choice(_d, resp):
+                def _on_sys_choice(resp):
                     if resp == "reset":
                         try:
                             os.remove(user_override)
@@ -3450,8 +3785,17 @@ class AutostartManager(Adw.ApplicationWindow):
                     elif resp == "root_del":
                         self._delete_app_rows(rows, delete_sys=True)
 
-                dlg.connect("response", _on_sys_choice)
-                dlg.present()
+                present_confirm_dialog(
+                    self,
+                    _("Bu öğeyi silmek istediğinize emin misiniz?"),
+                    app.name,
+                    responses=[
+                        ("cancel", _("İptal"), False),
+                        ("reset", _("Kullanıcı Ayarını Sıfırla"), False),
+                        ("root_del", _("Sistemden Sil (Root)"), True),
+                    ],
+                    on_response=_on_sys_choice,
+                )
                 return
 
         count = len(rows)
@@ -3460,13 +3804,13 @@ class AutostartManager(Adw.ApplicationWindow):
             if count == 1
             else _("Seçili {count} öğeyi silmek istediğinize emin misiniz?").format(count=count)
         )
-        dlg = Adw.MessageDialog.new(self, heading, ", ".join(r.app_data.name for r in rows[:5]))
-        dlg.add_response("no", _("İptal"))
-        dlg.add_response("yes", _("Sil"))
-        dlg.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
-        dlg.set_close_response("no")
-        dlg.connect("response", lambda _d, resp: self._delete_app_rows(rows, delete_sys=True) if resp == "yes" else None)
-        dlg.present()
+        present_confirm_dialog(
+            self,
+            heading,
+            ", ".join(r.app_data.name for r in rows[:5]),
+            responses=[("no", _("İptal"), False), ("yes", _("Sil"), True)],
+            on_response=lambda resp: self._delete_app_rows(rows, delete_sys=True) if resp == "yes" else None,
+        )
 
     def _delete_app_rows(self, rows, delete_sys=True):
         sys_targets = []
@@ -3989,17 +4333,8 @@ class AutostartManager(Adw.ApplicationWindow):
         rows = self.listbox_sched.get_selected_rows()
         if not rows:
             return
-        dlg = Adw.MessageDialog.new(
-            self,
-            _("Seçili görevleri silmek istiyor musunuz?"),
-            ", ".join(r.task_data["name"] for r in rows[:5]),
-        )
-        dlg.add_response("no", _("İptal"))
-        dlg.add_response("yes", _("Sil"))
-        dlg.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
-        dlg.set_close_response("no")
 
-        def _do_del(_d, resp):
+        def _do_del(resp):
             if resp != "yes":
                 return
             for r in rows:
@@ -4016,11 +4351,16 @@ class AutostartManager(Adw.ApplicationWindow):
             subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.load_sched_tasks()
 
-        dlg.connect("response", _do_del)
-        dlg.present()
+        present_confirm_dialog(
+            self,
+            _("Seçili görevleri silmek istiyor musunuz?"),
+            ", ".join(r.task_data["name"] for r in rows[:5]),
+            responses=[("no", _("İptal"), False), ("yes", _("Sil"), True)],
+            on_response=_do_del,
+        )
 
 
-class GSAMApplication(Adw.Application):
+class GSAMApplication(_BaseApplication):
     def __init__(self):
         super().__init__(
             application_id=APP_ID,

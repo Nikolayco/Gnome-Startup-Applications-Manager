@@ -447,3 +447,6 @@ msgstr "Custom Script"
 
 msgid "İkon Seç"
 msgstr "Choose Icon"
+
+msgid "Eksik sistem kütüphaneleri algılandı (gir1.2-gtk-4.0, gir1.2-adw-1).\nŞimdi otomatik kurmak için Tamam'a tıklayın."
+msgstr "Missing system libraries detected (gir1.2-gtk-4.0, gir1.2-adw-1).\nClick OK to install them automatically now."

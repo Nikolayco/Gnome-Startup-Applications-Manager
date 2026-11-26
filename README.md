@@ -10,7 +10,7 @@
 
 ---
 
-A modern **GTK 4 + Libadwaita** manager for GNOME startup applications with a full-fledged **Task Scheduler** backed by `systemd --user` and an integrated **Logs Viewer**. Built entirely in Python — zero external PyPI dependencies — and natively compatible with both **Wayland** and **X11**.
+A modern **GTK 4 + Libadwaita** manager for startup applications with a full-fledged **Task Scheduler** backed by `systemd --user` and an integrated **Logs Viewer**. Built entirely in Python — zero external PyPI dependencies — and natively compatible with **GNOME (Wayland & X11)** as well as **Linux Mint Cinnamon (Mint 21 & Mint 22)**.
 
 The application **automatically detects your system language** and displays in Turkish, English, Russian, or Bulgarian, adapting seamlessly to GNOME's Light and Dark themes.
 
@@ -38,8 +38,8 @@ The application **automatically detects your system language** and displays in T
 
 ### Logs & System Integration
 - **Integrated Logs Viewer** — inspect bounded timestamped stdout/stderr logs and `systemd` user journal entries per app or task
-- **System Tray (Isolated Helper)** — optional background tray icon & Quick Launch menu (with "Start Minimized in System Tray at Login" toggle)
-- **Wayland & X11 Native** — proper desktop app ID (`io.github.nikolayco.StartupManager`) and `StartupWMClass` matching
+- **System Tray (AppIndicator & Linux Mint XApp)** — optional background tray icon & Quick Launch menu supporting both `AyatanaAppIndicator3` and Mint's native `XApp.StatusIcon`
+- **GNOME & Linux Mint Cinnamon Ready (Wayland & X11)** — proper desktop app ID (`io.github.nikolayco.StartupManager`), `StartupWMClass`, `Mint-Y-Dark` theme synchronization, `X-Cinnamon` autostart keys, and pure-GTK 4 fallback when `libadwaita` is absent
 - **Safe Uninstallation** — unwrapping mechanism ensures your own startup entries continue working standalone even if you uninstall the manager
 - **Multi-language** — Turkish 🇹🇷, English 🇬🇧, Russian 🇷🇺, Bulgarian 🇧🇬
 
@@ -70,7 +70,7 @@ This installs `baslangic-yoneticisi` to `~/.local/bin` and adds it to your **GNO
 
 **CLI Options:** `baslangic-yoneticisi [--tray] [--version] [--help]`
 
-**Requirements:** Python 3.8+, GTK 4 (`gir1.2-gtk-4.0`), Libadwaita (`gir1.2-adw-1`), `systemd` *(optional: `gir1.2-ayatanaappindicator3-0.1` for system tray)*
+**Requirements:** Python 3.8+, GTK 4 (`gir1.2-gtk-4.0`), `systemd` *(`install.sh` automatically installs `gir1.2-gtk-4.0`, `gir1.2-adw-1`, and tray bindings when missing; Linux Mint `gir1.2-xapp-1.0` is supported natively)*
 
 ---
 

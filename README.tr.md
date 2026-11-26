@@ -10,7 +10,7 @@
 
 ---
 
-`systemd --user` altyapısıyla tam kapsamlı bir **Görev Zamanlayıcı** ve entegre **Kayıt (Log) Görüntüleyici** içeren, modern **GTK 4 + Libadwaita** tabanlı GNOME başlangıç uygulamaları yöneticisi. Tamamen Python ile yazılmıştır — sıfır harici PyPI bağımlılığı vardır ve hem **Wayland** hem **X11** oturumlarında tam uyumlu çalışır.
+`systemd --user` altyapısıyla tam kapsamlı bir **Görev Zamanlayıcı** ve entegre **Kayıt (Log) Görüntüleyici** içeren, modern **GTK 4 + Libadwaita** tabanlı başlangıç uygulamaları yöneticisi. Tamamen Python ile yazılmıştır — sıfır harici PyPI bağımlılığı vardır; **GNOME (Wayland & X11)** ve **Linux Mint Cinnamon (Mint 21 & Mint 22)** dahil tüm XDG uyumlu masaüstlerinde sorunsuz çalışır.
 
 Uygulama **sistem dilinizi ve açık/koyu temanızı otomatik olarak algılar**; Türkçe, İngilizce, Rusça veya Bulgarca olarak açılır.
 
@@ -37,7 +37,8 @@ Uygulama **sistem dilinizi ve açık/koyu temanızı otomatik olarak algılar**;
 
 ### Kayıtlar & Sistem Entegrasyonu
 - **Entegre Kayıtlar (Logs) Sekmesi** — başlangıç uygulamalarının çıktı kayıtlarını ve zamanlanmış görevlerin `journalctl --user` günlüklerini tek ekrandan inceleyin ve temizleyin
-- **Sistem Çekmecesi (İzole Yardımcı)** — arka planda sessiz çalışma, Hızlı Başlat menüsü ve "Oturum Açılışında Çekmecede Başlat" seçeneği
+- **Sistem Çekmecesi (AppIndicator & Linux Mint XApp)** — arka planda sessiz çalışma, Hızlı Başlat menüsü ve "Oturum Açılışında Çekmecede Başlat" seçeneği (`AyatanaAppIndicator3` ve Mint `XApp.StatusIcon` destekli)
+- **Linux Mint Cinnamon & GNOME Tam Uyumu** — `Mint-Y-Dark` koyu tema algılama, `X-Cinnamon` başlangıç anahtarları, `Libadwaita 1.1+` ve saf GTK 4 geri dönüş desteği
 - **Güvenli Kaldırma** — uygulamayı kaldırsanız bile kendi eklediğiniz başlangıç uygulamaları bağımsız komutlara dönüştürülerek çalışmaya devam eder
 - **Çoklu Dil** — Türkçe 🇹🇷, İngilizce 🇬🇧, Rusça 🇷🇺, Bulgarca 🇧🇬
 
@@ -68,7 +69,7 @@ Bu komut uygulamayı `~/.local/bin` dizinine kurar ve **GNOME Uygulama Izgarası
 
 **Komut Satırı Seçenekleri:** `baslangic-yoneticisi [--tray] [--version] [--help]`
 
-**Gereksinimler:** Python 3.8+, GTK 4 (`gir1.2-gtk-4.0`), Libadwaita (`gir1.2-adw-1`), `systemd` *(isteğe bağlı: sistem çekmecesi için `gir1.2-ayatanaappindicator3-0.1`)*
+**Gereksinimler:** Python 3.8+, GTK 4 (`gir1.2-gtk-4.0`), `systemd` *(Libadwaita `gir1.2-adw-1` ve sistem çekmecesi paketleri `install.sh` tarafından eksikse otomatik kurulur; Linux Mint `gir1.2-xapp-1.0` yerleşik desteklenir)*
 
 ---
 

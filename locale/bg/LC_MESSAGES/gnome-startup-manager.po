@@ -447,3 +447,6 @@ msgstr "Потребителски скрипт"
 
 msgid "İkon Seç"
 msgstr "Избор на икона"
+
+msgid "Eksik sistem kütüphaneleri algılandı (gir1.2-gtk-4.0, gir1.2-adw-1).\nŞimdi otomatik kurmak için Tamam'a tıklayın."
+msgstr "Открити са липсващи системни библиотеки (gir1.2-gtk-4.0, gir1.2-adw-1).\nНатиснете ОК за автоматично инсталиране."
