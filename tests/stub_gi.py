@@ -33,7 +33,7 @@ def install_stub_gi():
     gi.require_version = lambda *a, **k: None
     repo_pkg = types.ModuleType("gi.repository")
 
-    for modname in ["Gtk", "Adw", "GLib", "Gio", "GdkPixbuf", "Gdk", "Pango", "AyatanaAppIndicator3", "AppIndicator3"]:
+    for modname in ["Gtk", "Adw", "GLib", "Gio", "GdkPixbuf", "Gdk", "Pango", "GIRepository", "AyatanaAppIndicator3", "AppIndicator3"]:
         mod = _AutoModule(f"gi.repository.{modname}")
         setattr(repo_pkg, modname, mod)
         sys.modules[f"gi.repository.{modname}"] = mod

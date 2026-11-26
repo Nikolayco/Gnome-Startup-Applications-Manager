@@ -28,11 +28,12 @@ mkdir -p "$DATA_DIR"
 cp -r "$SCRIPT_DIR/locale" "$DATA_DIR/locale"
 echo "✓ Çeviri dosyaları kuruldu."
 
-# .desktop
+# .desktop (Wayland app_id + X11 StartupWMClass ile tam uyumlu)
 mkdir -p "$APPS_DIR"
-cp "$SCRIPT_DIR/baslangic-yoneticisi.desktop" "$APPS_DIR/baslangic-yoneticisi.desktop"
+rm -f "$APPS_DIR/baslangic-yoneticisi.desktop"
+cp "$SCRIPT_DIR/baslangic-yoneticisi.desktop" "$APPS_DIR/io.github.nikolayco.StartupManager.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
-echo "✓ Uygulama kısayolu oluşturuldu (App Grid)."
+echo "✓ Uygulama kısayolu oluşturuldu (App Grid — X11 & Wayland)."
 
 echo ""
 echo "✅ Tamamlandı! / Installation complete!"

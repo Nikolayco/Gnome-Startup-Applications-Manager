@@ -1,5 +1,9 @@
 msgid ""
 msgstr ""
+"Project-Id-Version: gnome-startup-manager\n"
+"PO-Revision-Date: 2026-11-26 16:30+0300\n"
+"Last-Translator: Nikolayco <nikolayco@gmail.com>\n"
+"Language-Team: Bulgarian\n"
 "Language: bg\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -157,9 +161,6 @@ msgstr "Винаги показвай в системния трей:"
 
 msgid "Sisteminizde systemd bulunamadığı için zamanlayıcı kullanılamıyor."
 msgstr "Планировщикът е недостъпен: systemd не е намерен в системата."
-
-msgid "Sürüm: v260901.200947\nGeliştirici: Nikolayco"
-msgstr "Версия: v260901.200947\nРазработчик: Nikolayco"
 
 msgid "Sürüm"
 msgstr "Версия"
@@ -362,3 +363,87 @@ msgstr "Календар:"
 
 msgid "Bilinmiyor"
 msgstr "Неизвестно"
+
+msgid "Cmt"
+msgstr "Съб"
+
+msgid "Cum"
+msgstr "Пет"
+
+msgid "GitHub Sayfası"
+msgstr "Страница в GitHub"
+
+msgid "Görev başlatıldı."
+msgstr "Задачата е стартирана."
+
+msgid "Haftanın Günleri"
+msgstr "Дни от седмицата"
+
+msgid "Henüz kayıt bulunmuyor."
+msgstr "Все още няма налични записи."
+
+msgid "Henüz zamanlanmış görev yok"
+msgstr "Все още няма планирани задачи"
+
+msgid "Kaydı Temizle"
+msgstr "Изчисти записа"
+
+msgid "Kayıt temizlendi."
+msgstr "Записът е изчистен."
+
+msgid "Kayıtlar"
+msgstr "Дневници"
+
+msgid "Kayıtları Gör"
+msgstr "Преглед на записите"
+
+msgid "Kullanıcı Ayarını Sıfırla"
+msgstr "Нулиране на потребителската настройка"
+
+msgid "Küçültülmüş"
+msgstr "Минимизиран"
+
+msgid "Normal"
+msgstr "Нормален"
+
+msgid "Oturum Açılışında Çekmecede (Tray) Başlat:"
+msgstr "Стартиране минимизирано в системния трей при вход:"
+
+msgid "Paz"
+msgstr "Нед"
+
+msgid "Per"
+msgstr "Чет"
+
+msgid "Pzt"
+msgstr "Пон"
+
+msgid "Sal"
+msgstr "Вто"
+
+msgid "Seçili {count} öğeyi silmek istediğinize emin misiniz?"
+msgstr "Сигурни ли сте, че искате да изтриете избраните {count} елемента?"
+
+msgid "Sistemden Sil (Root)"
+msgstr "Изтриване от системата (Root)"
+
+msgid "Tam Ekran"
+msgstr "Максимизиран"
+
+msgid "Tamam"
+msgstr "ОК"
+
+msgid "Yenile"
+msgstr "Обнови"
+
+msgid "sn"
+msgstr "сек"
+
+msgid "Çar"
+msgstr "Сря"
+
+msgid "Özel Kod"
+msgstr "Потребителски скрипт"
+
+msgid "İkon Seç"
+msgstr "Избор на икона"

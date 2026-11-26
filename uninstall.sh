@@ -25,8 +25,10 @@ echo "✓ Çeviri dosyaları kaldırıldı."
 rm -rf "$HOME/.local/share/Gnome-Startup-Applications-Manager/"
 echo "✓ Uygulama verileri kaldırıldı."
 
-# .desktop launcher
+# .desktop launcher (hem yeni Wayland/X11 kimliği hem eski dosya adı)
+rm -f "$HOME/.local/share/applications/io.github.nikolayco.StartupManager.desktop"
 rm -f "$HOME/.local/share/applications/baslangic-yoneticisi.desktop"
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 echo "✓ Uygulama başlatıcısı kaldırıldı."
 
 # Zamanlayıcı (systemd user timers/services created by the app)

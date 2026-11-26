@@ -316,7 +316,7 @@ class TranslationCoverageTestCase(unittest.TestCase):
     Turkish source (e.g. "-", or "Terminal" which is already English)."""
 
     ALLOWED_IDENTITY = {
-        "en": {"-", "Terminal"},
+        "en": {"-", "Terminal", "Normal"},
         "ru": {"-"},
         "bg": {"-"},
     }
