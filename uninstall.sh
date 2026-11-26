@@ -7,10 +7,10 @@ echo ""
 
 # Kullanıcının kendi eklediği başlangıç öğelerinin runner.py silindikten sonra da
 # çalışmaya devam etmesi için GSAM sarmalayıcılarını güvenli biçimde çöz:
-if [ -x "$HOME/.local/bin/baslangic-yoneticisi" ]; then
-    "$HOME/.local/bin/baslangic-yoneticisi" --unwrap-autostart 2>/dev/null || true
-elif [ -f "$SCRIPT_DIR/baslangic-yoneticisi.py" ]; then
+if [ -f "$SCRIPT_DIR/baslangic-yoneticisi.py" ]; then
     python3 "$SCRIPT_DIR/baslangic-yoneticisi.py" --unwrap-autostart 2>/dev/null || true
+elif [ -x "$HOME/.local/bin/baslangic-yoneticisi" ] && grep -q -- "--unwrap-autostart" "$HOME/.local/bin/baslangic-yoneticisi" 2>/dev/null; then
+    "$HOME/.local/bin/baslangic-yoneticisi" --unwrap-autostart 2>/dev/null || true
 fi
 
 # Uygulama binary

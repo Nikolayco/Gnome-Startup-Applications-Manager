@@ -190,10 +190,10 @@ msgid "Tüm Dosyalar"
 msgstr "Всички файлове"
 
 msgid "Uygulama Adı"
-msgstr "Ime на приложението"
+msgstr "Име на приложението"
 
 msgid "Uygulama Adı:"
-msgstr "Ime на приложението:"
+msgstr "Име на приложението:"
 
 msgid "Uygulama Ara..."
 msgstr "Търси приложение..."

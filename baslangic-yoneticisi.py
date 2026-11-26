@@ -213,10 +213,11 @@ def unwrap_gsam_autostart_entries(autostart_dir=None, scripts_dir=None, preserve
                 os.chmod(dest, 0o755)
                 gsam_cmd = shlex.quote(dest) if " " in dest else dest
 
-        if "\n" in gsam_cmd:
+        if re.search(r"[\n|&;<>()$`~*?\[\]{}]", gsam_cmd):
             exec_val = f"bash -c {shlex.quote(gsam_cmd)}"
         else:
             exec_val = gsam_cmd
+        encoded_exec_val = encode_desktop_value(exec_val.replace("%", "%%"))
 
         new_lines = []
         wrote_exec = False
@@ -225,12 +226,21 @@ def unwrap_gsam_autostart_entries(autostart_dir=None, scripts_dir=None, preserve
         for line in lines:
             stripped = line.strip()
             if stripped.startswith("[") and stripped.endswith("]"):
+                if in_desktop_entry:
+                    if not wrote_exec:
+                        new_lines.append(f"Exec={encoded_exec_val}\n")
+                        wrote_exec = True
+                    if not wrote_term:
+                        new_lines.append(f"Terminal={'true' if gsam_term else 'false'}\n")
+                        wrote_term = True
                 in_desktop_entry = (stripped == "[Desktop Entry]")
+                new_lines.append(line)
+                continue
             if in_desktop_entry:
                 if stripped.startswith(("X-GSAM-Cmd=", "X-GSAM-Terminal=", "X-GSAM-TermSize=")):
                     continue
                 if stripped.startswith("Exec="):
-                    new_lines.append(f"Exec={exec_val}\n")
+                    new_lines.append(f"Exec={encoded_exec_val}\n")
                     wrote_exec = True
                     continue
                 if stripped.lower().startswith("terminal="):
@@ -240,7 +250,7 @@ def unwrap_gsam_autostart_entries(autostart_dir=None, scripts_dir=None, preserve
             new_lines.append(line)
 
         if not wrote_exec:
-            new_lines.append(f"Exec={exec_val}\n")
+            new_lines.append(f"Exec={encoded_exec_val}\n")
         if not wrote_term:
             new_lines.append(f"Terminal={'true' if gsam_term else 'false'}\n")
 
@@ -386,7 +396,7 @@ if __name__ == "__main__":
 MINIMIZE_WRAPPER_SH_SOURCE = """#!/bin/bash
 TITLE="$1"
 shift
-if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] && [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null 2>&1; then
+if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null 2>&1; then
     (
         for _ in $(seq 1 30); do
             WID=$(xdotool search --name "$TITLE" 2>/dev/null | head -1)
@@ -573,13 +583,11 @@ def extract_target_executable(cmd):
     """Return (executable_token, script_arg_or_None) for accurate process matching."""
     if not cmd:
         return "", None
-    clean_cmd = re.sub(r"%[fFuUdDnNickvm]", "", cmd).strip()
-    if not clean_cmd:
-        return "", None
     try:
-        tokens = shlex.split(clean_cmd)
+        raw_tokens = shlex.split(cmd.strip())
     except ValueError:
-        tokens = clean_cmd.split()
+        raw_tokens = cmd.strip().split()
+    tokens = [t.replace("%%", "%") for t in raw_tokens if not re.fullmatch(r"%[a-zA-Z]", t)]
     tokens = _strip_env_tokens(tokens)
     if not tokens:
         return "", None
@@ -588,7 +596,7 @@ def extract_target_executable(cmd):
     if first_base in ("gnome-terminal", "ptyxis", "kgx") and "--" in tokens:
         sep = tokens.index("--")
         tokens = _strip_env_tokens(tokens[sep + 1:])
-    elif first_base in ("x-terminal-emulator", "xfce4-terminal", "xterm") and "-e" in tokens:
+    elif first_base in ("x-terminal-emulator", "xfce4-terminal", "konsole", "kitty", "alacritty", "xterm") and "-e" in tokens:
         sep = tokens.index("-e")
         rest = tokens[sep + 1:]
         if len(rest) == 1:
@@ -683,13 +691,28 @@ def stop_app_process(filename, cmd, procs_by_pid=None, scripts_dir=None, pid_fil
     scripts_dir = scripts_dir or CUSTOM_SCRIPTS_DIR
     pid_file = pid_file_override or os.path.join(scripts_dir, "pids", f"{filename}.pid")
 
+    if procs_by_pid is None:
+        try:
+            res = subprocess.run(["ps", "-eo", "pid,ppid,%cpu,rss,args="], stdout=subprocess.PIPE, text=True, timeout=3)
+            procs_by_pid, _ = parse_ps_table(res.stdout)
+        except Exception:
+            procs_by_pid = {}
+
     if os.path.exists(pid_file):
         try:
             with open(pid_file, "r", encoding="utf-8") as f:
                 pid_str = f.read().strip()
-            if pid_str.isdigit():
-                os.kill(int(pid_str), signal.SIGTERM)
-                return True
+            if pid_str.isdigit() and pid_str in procs_by_pid:
+                p_args = procs_by_pid[pid_str].get("args", "")
+                pid_base = os.path.basename(pid_file)
+                if "runner.py" in p_args and (pid_base in p_args or (filename and filename in p_args)):
+                    os.kill(int(pid_str), signal.SIGTERM)
+                    return True
+            # Stale or recycled PID file — remove it instead of killing an unrelated process
+            try:
+                os.remove(pid_file)
+            except OSError:
+                pass
         except ProcessLookupError:
             try:
                 os.remove(pid_file)
@@ -697,13 +720,6 @@ def stop_app_process(filename, cmd, procs_by_pid=None, scripts_dir=None, pid_fil
                 pass
         except OSError:
             pass
-
-    if procs_by_pid is None:
-        try:
-            res = subprocess.run(["ps", "-eo", "pid,ppid,%cpu,rss,args="], stdout=subprocess.PIPE, text=True, timeout=3)
-            procs_by_pid, _ = parse_ps_table(res.stdout)
-        except Exception:
-            procs_by_pid = {}
 
     matched_pid = find_running_app_pid(filename, cmd, procs_by_pid, scripts_dir=scripts_dir)
     if matched_pid and matched_pid.isdigit():
@@ -1002,7 +1018,8 @@ def is_appindicator_available():
         try:
             gi.require_version("GIRepository", gir_ver)
             from gi.repository import GIRepository
-            repo = GIRepository.Repository.get_default()
+            repo_cls = GIRepository.Repository
+            repo = repo_cls.dup_default() if hasattr(repo_cls, "dup_default") else repo_cls.get_default()
             if hasattr(repo, "enumerate_versions"):
                 if repo.enumerate_versions("AyatanaAppIndicator3") or repo.enumerate_versions("AppIndicator3"):
                     return True
@@ -1062,11 +1079,42 @@ def _ensure_css():
     if display is None:
         return
     provider = Gtk.CssProvider()
-    provider.load_from_data(_APP_CSS.encode("utf-8"))
+    if hasattr(provider, "load_from_string"):
+        provider.load_from_string(_APP_CSS)
+    else:
+        provider.load_from_data(_APP_CSS.encode("utf-8"))
     Gtk.StyleContext.add_provider_for_display(
         display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
     _css_installed = True
+
+
+def _pick_file_dialog(parent, title, on_picked):
+    """Open native portal file picker on GTK 4.10+, falling back to FileChooserNative on GTK 4.0-4.8."""
+    if hasattr(Gtk, "FileDialog"):
+        fd = Gtk.FileDialog(title=title)
+
+        def _done(dlg, res):
+            try:
+                gf = dlg.open_finish(res)
+            except GLib.Error:
+                return
+            if gf and gf.get_path():
+                on_picked(gf.get_path())
+
+        fd.open(parent, None, _done)
+    else:
+        native = Gtk.FileChooserNative.new(title, parent, Gtk.FileChooserAction.OPEN, _("Seç"), _("İptal"))
+
+        def _resp(dlg, response):
+            if response == Gtk.ResponseType.ACCEPT:
+                gf = dlg.get_file()
+                if gf and gf.get_path():
+                    on_picked(gf.get_path())
+            dlg.destroy()
+
+        native.connect("response", _resp)
+        native.show()
 
 
 def make_app_icon_image(icon_str, pixel_size=32):
@@ -1334,18 +1382,7 @@ class CommandSourceEditor:
         self.stack.set_visible_child_name("file")
 
     def on_browse_clicked(self, _widget):
-        file_dialog = Gtk.FileDialog(title=_("Çalıştırılacak Dosyayı Seçin"))
-
-        def _on_done(dlg, result):
-            try:
-                gfile = dlg.open_finish(result)
-            except GLib.Error:
-                return
-            if not gfile:
-                return
-            filepath = gfile.get_path()
-            if not filepath:
-                return
+        def _picked(filepath):
             self.entry_cmd.set_text(f'"{filepath}"' if " " in filepath else filepath)
             if not self.entry_name.get_text().strip():
                 stem = os.path.splitext(os.path.basename(filepath))[0]
@@ -1353,7 +1390,7 @@ class CommandSourceEditor:
             if filepath.endswith((".sh", ".py")):
                 self.terminal_toggle.set_active(True)
 
-        file_dialog.open(self.parent_window, None, _on_done)
+        _pick_file_dialog(self.parent_window, _("Çalıştırılacak Dosyayı Seçin"), _picked)
 
 
 def show_error_dialog(parent, heading, body):
@@ -1490,17 +1527,7 @@ class AppDialog(Gtk.Window):
         self.btn_icon_preview.set_child(make_app_icon_image(self.original_icon, 24))
 
     def _on_pick_icon_clicked(self, _btn):
-        fd = Gtk.FileDialog(title=_("İkon Seç"))
-
-        def _done(dlg, res):
-            try:
-                gf = dlg.open_finish(res)
-            except GLib.Error:
-                return
-            if gf and gf.get_path():
-                self._set_icon(gf.get_path())
-
-        fd.open(self, None, _done)
+        _pick_file_dialog(self, _("İkon Seç"), self._set_icon)
 
     def _on_save_clicked(self, _btn):
         name = self.entry_name.get_text().strip()
@@ -2527,15 +2554,12 @@ class AutostartManager(Adw.ApplicationWindow):
         try:
             is_max = self.is_maximized()
             self.config["window_maximized"] = bool(is_max)
-            if not is_max:
-                w, h = self.get_default_size()
-                alloc_w, alloc_h = self.get_width(), self.get_height()
-                if alloc_w > 200 and alloc_h > 200:
-                    w, h = alloc_w, alloc_h
-                if w > 200 and h > 200:
-                    self.config["window_width"] = w
-                    self.config["window_height"] = h
-            self.config["paned_position"] = self.paned.get_position()
+            alloc_w, alloc_h = self.get_width(), self.get_height()
+            if not is_max and alloc_w > 200 and alloc_h > 200:
+                self.config["window_width"] = alloc_w
+                self.config["window_height"] = alloc_h
+            if alloc_w > 200 and alloc_h > 200 and self.paned.get_position() > 40:
+                self.config["paned_position"] = self.paned.get_position()
             self.save_settings()
         except Exception:
             pass
@@ -2854,7 +2878,7 @@ class AutostartManager(Adw.ApplicationWindow):
                             if localized_name is None or tag == lang_code:
                                 localized_name = val
                     elif key_s == "Exec":
-                        cmd = val
+                        cmd = decode_desktop_value(val).replace("%%", "%")
                     elif key_s == "Comment":
                         raw_comment = val
                     elif key_s.startswith("Comment[") and key_s.endswith("]"):
@@ -3061,25 +3085,31 @@ class AutostartManager(Adw.ApplicationWindow):
                     final_cmd = f"ptyxis --maximize -- {runner_exec}"
                 else:
                     final_cmd = f"{term} -- {runner_exec}"
+            elif term in ("konsole", "kitty", "alacritty", "xterm"):
+                final_cmd = f"{term} -e {runner_exec}"
             else:
-                final_cmd = f'{term} -e "{runner_exec}"'
+                final_cmd = f"{term} -e {shlex.quote(runner_exec)}"
         else:
             final_cmd = runner_exec
 
+        encoded_exec = encode_desktop_value(final_cmd.replace("%", "%%"))
         icon_val = (icon or "application-x-executable").strip()
         en_str = "true" if enabled else "false"
         hidden_str = "false" if enabled else "true"
         clean_name = name.replace("\n", " ").strip()
         clean_comment = (comment or "").replace("\n", " ").strip()
         content = (
-            f"[Desktop Entry]\nType=Application\nName={clean_name}\nExec={final_cmd}\n"
+            f"[Desktop Entry]\nType=Application\nName={clean_name}\nExec={encoded_exec}\n"
             f"Comment={clean_comment}\nIcon={icon_val}\nTerminal=false\n"
             f"Hidden={hidden_str}\nX-GNOME-Autostart-enabled={en_str}\n"
         )
         if delay > 0:
             content += f"X-GNOME-Autostart-Delay={delay}\n"
         for k, v in (extra_keys or {}).items():
-            if k in ("OnlyShowIn", "NotShowIn", "Path", "StartupNotify"):
+            if k in (
+                "OnlyShowIn", "NotShowIn", "Path", "StartupNotify",
+                "NoDisplay", "AutostartCondition", "X-GNOME-Autostart-Phase",
+            ):
                 content += f"{k}={v}\n"
         content += f"X-GSAM-Cmd={encode_desktop_value(cmd)}\n"
         content += f"X-GSAM-Terminal={'true' if terminal else 'false'}\n"
@@ -3252,6 +3282,7 @@ class AutostartManager(Adw.ApplicationWindow):
             vbox.append(btn)
 
         pop.set_child(vbox)
+        pop.connect("closed", lambda p: (p.unparent(), setattr(self, "_active_popover", None) if self._active_popover is p else None))
         self._active_popover = pop
         pop.popup()
 
@@ -3318,8 +3349,9 @@ class AutostartManager(Adw.ApplicationWindow):
         if rows:
             open_folder_native(os.path.dirname(rows[0].app_data.path))
 
-    def _launch_app_entry(self, app: AutostartApp):
+    def _build_launch_argv(self, app: AutostartApp):
         exec_cmd = None
+        has_gsam_cmd = False
         if app.path and os.path.exists(app.path):
             try:
                 with open(app.path, "r", encoding="utf-8", errors="ignore") as f:
@@ -3331,24 +3363,38 @@ class AutostartManager(Adw.ApplicationWindow):
                             continue
                         if in_de is False:
                             continue
-                        if line.startswith("Exec="):
-                            exec_cmd = line.split("=", 1)[1]
-                            break
+                        if line.startswith("Exec=") and exec_cmd is None:
+                            exec_cmd = decode_desktop_value(line.split("=", 1)[1])
+                        elif line.startswith("X-GSAM-Cmd="):
+                            has_gsam_cmd = True
             except OSError:
                 exec_cmd = None
 
-        raw_to_run = exec_cmd or app.cmd
-        if not raw_to_run:
-            return
-        clean = re.sub(r"%[fFuUdDnNickvm]", "", raw_to_run).strip()
-        if not exec_cmd and app.terminal:
+        if exec_cmd:
+            unescaped = exec_cmd.replace("%%", "%")
+            tokens = shlex.split(unescaped)
+            if not has_gsam_cmd and "runner.py" not in unescaped:
+                tokens = [t for t in tokens if not re.fullmatch(r"%[a-zA-Z]", t)]
+            return tokens
+
+        if not app.cmd:
+            return []
+        tokens = [t for t in shlex.split(app.cmd) if not re.fullmatch(r"%[a-zA-Z]", t)]
+        if app.terminal:
             term = detect_terminal_emulator()
             if term in ("gnome-terminal", "ptyxis", "kgx"):
-                clean = f"{term} -- {clean}"
-            else:
-                clean = f'{term} -e "{clean}"'
+                return [term, "--", *tokens]
+            if term in ("konsole", "kitty", "alacritty", "xterm"):
+                return [term, "-e", *tokens]
+            return [term, "-e", " ".join(shlex.quote(t) for t in tokens)]
+        return tokens
+
+    def _launch_app_entry(self, app: AutostartApp):
         try:
-            subprocess.Popen(shlex.split(clean), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            argv = self._build_launch_argv(app)
+            if not argv:
+                return
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
             show_error_dialog(self, _("Çalıştırma Hatası!"), str(e))
 
@@ -3485,20 +3531,21 @@ class AutostartManager(Adw.ApplicationWindow):
     # Logs Viewer Page
     # -----------------------------------------------------------------------
 
-    def _refresh_log_sources(self):
+    def _refresh_log_sources(self, ensure_identifier=None):
         if not hasattr(self, "logs_dropdown"):
             return
-        prev_id = None
-        sel_idx = self.logs_dropdown.get_selected()
-        if 0 <= sel_idx < len(self._log_items):
-            prev_id = self._log_items[sel_idx][0]
+        prev_id = ensure_identifier
+        if prev_id is None:
+            sel_idx = self.logs_dropdown.get_selected()
+            if 0 <= sel_idx < len(self._log_items):
+                prev_id = self._log_items[sel_idx][0]
 
         items = []
         for row in self._iter_listbox_rows(self.listbox_user):
             items.append((row.app_data.filename, f"🚀 {row.app_data.name}", False))
         for row in self._iter_listbox_rows(self.listbox_sys):
             log_file = os.path.join(CUSTOM_SCRIPTS_DIR, "logs", f"{row.app_data.filename}.log")
-            if os.path.exists(log_file):
+            if os.path.exists(log_file) or row.app_data.filename == ensure_identifier:
                 items.append((row.app_data.filename, f"⚙️ {row.app_data.name}", False))
         if hasattr(self, "listbox_sched"):
             for srow in self._iter_listbox_rows(self.listbox_sched):
@@ -3519,7 +3566,7 @@ class AutostartManager(Adw.ApplicationWindow):
 
     def open_logs_for(self, identifier, is_sched=False):
         self.stack.set_visible_child_name("page_logs")
-        self._refresh_log_sources()
+        self._refresh_log_sources(ensure_identifier=(None if is_sched else identifier))
         for i, (iid, _lbl, item_sched) in enumerate(self._log_items):
             if iid == identifier and item_sched == is_sched:
                 self.logs_dropdown.set_selected(i)
@@ -3567,12 +3614,20 @@ class AutostartManager(Adw.ApplicationWindow):
         self.check_linger_status()
 
     def _query_timers_batch(self):
+        if not os.path.isdir(SYSTEMD_USER_DIR):
+            return {}
+        unit_names = [
+            os.path.basename(tf)
+            for tf in sorted(glob.glob(os.path.join(SYSTEMD_USER_DIR, "gsam-*.timer")))
+        ]
+        if not unit_names:
+            return {}
         try:
             res = subprocess.run(
                 [
                     "systemctl", "--user", "show",
                     "--property=Id,ActiveState,UnitFileState,NextElapseUSecRealtime,NextElapseUSecMonotonic",
-                    "--", "gsam-*.timer",
+                    "--", *unit_names,
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3,
             )
@@ -3661,8 +3716,10 @@ class AutostartManager(Adw.ApplicationWindow):
                 run_cmd = f"gnome-terminal --wait -- bash -c {shlex.quote(raw_cmd)}"
             elif term in ("ptyxis", "kgx"):
                 run_cmd = f"{term} -- bash -c {shlex.quote(raw_cmd)}"
+            elif term in ("konsole", "kitty", "alacritty", "xterm"):
+                run_cmd = f"{term} -e bash -c {shlex.quote(raw_cmd)}"
             else:
-                run_cmd = f"{term} -e {shlex.quote(raw_cmd)}"
+                run_cmd = f"{term} -e {shlex.quote(f'bash -c {shlex.quote(raw_cmd)}')}"
         else:
             run_cmd = raw_cmd
 
