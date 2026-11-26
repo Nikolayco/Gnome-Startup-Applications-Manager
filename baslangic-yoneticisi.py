@@ -627,6 +627,114 @@ def stop_app_process(filename, cmd, procs_by_pid=None, scripts_dir=None, pid_fil
     return False
 
 
+_VALID_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def escape_systemd_specifiers(text):
+    """Escape % as %% so systemd unit files do not expand date/printf specifiers."""
+    return (text or "").replace("%", "%%")
+
+
+def unescape_systemd_specifiers(text):
+    """Reverse escape_systemd_specifiers()."""
+    return (text or "").replace("%%", "%")
+
+
+def validate_calendar_spec(spec):
+    """Validate a systemd OnCalendar= specification via systemd-analyze when present."""
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        return False, "Empty calendar specification"
+    if shutil.which("systemd-analyze"):
+        try:
+            res = subprocess.run(
+                ["systemd-analyze", "calendar", cleaned],
+                capture_output=True, text=True, timeout=3,
+            )
+            if res.returncode != 0:
+                msg = (res.stderr or res.stdout or "Invalid OnCalendar specification").strip()
+                return False, msg
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+    return True, ""
+
+
+def parse_calendar_spec_for_ui(spec):
+    """Classify an OnCalendar= expression into everyday, weekdays, date, or advanced."""
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        return {"mode": "everyday", "hour": 9, "minute": 0, "days": [], "date": None, "raw": ""}
+
+    parts = cleaned.split()
+    time_re = re.compile(r"^(\d{1,2}):(\d{2})(?::00)?$")
+
+    if len(parts) == 2:
+        date_part, time_part = parts
+        tm = time_re.match(time_part)
+        if tm:
+            h, m = int(tm.group(1)), int(tm.group(2))
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                if date_part == "*-*-*":
+                    return {"mode": "everyday", "hour": h, "minute": m, "days": [], "date": None, "raw": cleaned}
+                dm = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", date_part)
+                if dm:
+                    y, mo, d = int(dm.group(1)), int(dm.group(2)), int(dm.group(3))
+                    if 1 <= mo <= 12 and 1 <= d <= 31:
+                        return {"mode": "date", "hour": h, "minute": m, "days": [], "date": (y, mo, d), "raw": cleaned}
+
+    if len(parts) == 3:
+        days_part, date_part, time_part = parts
+        tm = time_re.match(time_part)
+        if date_part == "*-*-*" and tm:
+            h, m = int(tm.group(1)), int(tm.group(2))
+            day_tokens = [d.strip() for d in days_part.split(",") if d.strip()]
+            if day_tokens and all(d in _VALID_WEEKDAYS for d in day_tokens) and 0 <= h <= 23 and 0 <= m <= 59:
+                return {"mode": "weekdays", "hour": h, "minute": m, "days": day_tokens, "date": None, "raw": cleaned}
+
+    return {"mode": "advanced", "hour": 9, "minute": 0, "days": [], "date": None, "raw": cleaned}
+
+
+def parse_systemctl_show_timers(output):
+    """Parse batched `systemctl --user show` output for gsam-*.timer units."""
+    result = {}
+    current = {}
+
+    def flush(block):
+        unit_id = block.get("Id", "").strip()
+        if not unit_id:
+            return
+        active = block.get("ActiveState", "").strip() == "active"
+        next_rt = block.get("NextElapseUSecRealtime", "").strip()
+        next_mono = block.get("NextElapseUSecMonotonic", "").strip()
+        next_run = "-"
+        for candidate in (next_rt, next_mono):
+            if candidate and candidate.lower() not in ("n/a", "0", "infinity", "-"):
+                # Strip trailing timezone token if verbose, keep readable date/time
+                tokens = candidate.split()
+                if len(tokens) >= 4 and re.match(r"^\d{4}-\d{2}-\d{2}$", tokens[1]):
+                    next_run = f"{tokens[0]} {tokens[1]} {tokens[2]}"
+                else:
+                    next_run = candidate
+                break
+        result[unit_id] = {"enabled": active, "next_run": next_run}
+
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            flush(current)
+            current = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k == "Id" and current.get("Id"):
+                flush(current)
+                current = {}
+            current[k] = v
+    flush(current)
+    return result
+
+
 def generate_unique_desktop_filename(name, autostart_dir=None, sys_autostart_dir=None):
     """Create a collision-free, Unicode-safe .desktop filename for a new startup item."""
     autostart_dir = autostart_dir or AUTOSTART_DIR
@@ -2859,35 +2967,227 @@ class AutostartManager(Gtk.Window):
         self.load_sched_tasks()
         return True
 
-    def _write_systemd_files(self, task_id, name, cmd, t_type, v1, v2):
-        import shlex, os
+    def _default_systemd_activator(self, task_id, t_type="", v1="", keep_enabled=True):
+        if t_type == "calendar":
+            ok, msg = validate_calendar_spec(v1)
+            if not ok:
+                return False, msg
+        # Import X11 and Wayland session variables into systemd --user so GUI/terminal tasks work on both
+        subprocess.run(
+            [
+                "systemctl", "--user", "import-environment",
+                "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+                "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if keep_enabled:
+            res = subprocess.run(
+                ["systemctl", "--user", "enable", "--now", f"{task_id}.timer"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            if res.returncode != 0:
+                return False, (res.stderr.strip() or _("Geçersiz zamanlayıcı ayarı."))
+        return True, ""
+
+    def apply_scheduled_task_transaction(self, task_id, name, cmd, t_type, v1, v2, is_terminal=False, keep_enabled=True, activator=None):
+        """Write .service and .timer atomically; restore previous files on validation/activation failure."""
+        os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+        sf = os.path.join(SYSTEMD_USER_DIR, f"{task_id}.service")
+        tf = os.path.join(SYSTEMD_USER_DIR, f"{task_id}.timer")
+
+        orig_sf = None
+        orig_tf = None
+        if os.path.exists(sf):
+            with open(sf, "r", encoding="utf-8", errors="ignore") as f:
+                orig_sf = f.read()
+        if os.path.exists(tf):
+            with open(tf, "r", encoding="utf-8", errors="ignore") as f:
+                orig_tf = f.read()
+
+        self._write_systemd_files(task_id, name, cmd, t_type, v1, v2, is_terminal=is_terminal)
+
+        if activator is not None:
+            ok, err_msg = activator(task_id)
+        else:
+            ok, err_msg = self._default_systemd_activator(task_id, t_type=t_type, v1=v1, keep_enabled=keep_enabled)
+
+        if not ok:
+            if orig_sf is not None:
+                with open(sf, "w", encoding="utf-8") as f:
+                    f.write(orig_sf)
+            elif os.path.exists(sf):
+                os.remove(sf)
+
+            if orig_tf is not None:
+                with open(tf, "w", encoding="utf-8") as f:
+                    f.write(orig_tf)
+            elif os.path.exists(tf):
+                os.remove(tf)
+
+            if activator is None and shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return False, err_msg
+
+        return True, ""
+
+    def _write_systemd_files(self, task_id, name, cmd, t_type, v1, v2, is_terminal=False):
+        os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+        os.makedirs(os.path.join(CUSTOM_SCRIPTS_DIR, "pids"), exist_ok=True)
+        os.makedirs(os.path.join(CUSTOM_SCRIPTS_DIR, "logs"), exist_ok=True)
+
         runner_path = os.path.join(CUSTOM_SCRIPTS_DIR, "runner.py")
         pid_file = os.path.join(CUSTOM_SCRIPTS_DIR, "pids", f"{task_id}.pid")
         log_file = os.path.join(CUSTOM_SCRIPTS_DIR, "logs", f"{task_id}.log")
-        exec_start = f'python3 {shlex.quote(runner_path)} {shlex.quote(pid_file)} {shlex.quote(cmd)} {shlex.quote(log_file)}'
-        
-        srv = f"""[Unit]
-Description=GSAM Görev: {name}
 
-[Service]
-Type=oneshot
-ExecStart={exec_start}
-"""
-        with open(os.path.join(SYSTEMD_USER_DIR, f"{task_id}.service"), "w") as f: f.write(srv)
-        
-        tmr = f"""[Unit]
-Description=Timer: {name}
+        raw_cmd = cmd
+        if is_terminal:
+            term = detect_terminal_emulator()
+            if term == "gnome-terminal":
+                run_cmd = f"gnome-terminal --wait -- bash -c {shlex.quote(raw_cmd)}"
+            elif term in ("ptyxis", "kgx"):
+                run_cmd = f"{term} -- bash -c {shlex.quote(raw_cmd)}"
+            else:
+                run_cmd = f"{term} -e {shlex.quote(raw_cmd)}"
+        else:
+            run_cmd = raw_cmd
 
-[Timer]
-Persistent=true
-"""
-        if t_type == 'interval': tmr += f"OnUnitActiveSec={v1}{v2}\n"
-        elif t_type == 'calendar': tmr += f"OnCalendar={v1}\n"
-        elif t_type == 'boot': tmr += f"OnBootSec={v1}s\n"
-        elif t_type == 'login': tmr += f"OnStartupSec={v1}s\n"
+        term_flag = "1" if is_terminal else "0"
+        exec_start = (
+            f"python3 {shlex.quote(runner_path)} {shlex.quote(pid_file)} "
+            f"{shlex.quote(run_cmd)} {shlex.quote(log_file)} {term_flag}"
+        )
+
+        clean_name = name.replace("\n", " ").strip()
+        esc_name = escape_systemd_specifiers(clean_name)
+        esc_exec = escape_systemd_specifiers(exec_start)
+
+        srv = (
+            f"# X-GSAM-Name={encode_desktop_value(clean_name)}\n"
+            f"# X-GSAM-Cmd={encode_desktop_value(raw_cmd)}\n"
+            f"# X-GSAM-Terminal={'true' if is_terminal else 'false'}\n"
+            "[Unit]\n"
+            f"Description=GSAM Görev: {esc_name}\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"ExecStart={esc_exec}\n"
+        )
+        with open(os.path.join(SYSTEMD_USER_DIR, f"{task_id}.service"), "w", encoding="utf-8") as f:
+            f.write(srv)
+
+        tmr = (
+            "[Unit]\n"
+            f"Description=Timer: {esc_name}\n\n"
+            "[Timer]\n"
+            "Persistent=true\n"
+        )
+        if t_type == "interval":
+            tmr += f"OnActiveSec={v1}{v2}\nOnUnitActiveSec={v1}{v2}\n"
+        elif t_type == "calendar":
+            tmr += f"OnCalendar={v1}\n"
+        elif t_type == "boot":
+            tmr += f"OnBootSec={v1}s\n"
+        elif t_type == "login":
+            tmr += f"OnStartupSec={v1}s\n"
         tmr += "[Install]\nWantedBy=timers.target\n"
-        
-        with open(os.path.join(SYSTEMD_USER_DIR, f"{task_id}.timer"), "w") as f: f.write(tmr)
+
+        with open(os.path.join(SYSTEMD_USER_DIR, f"{task_id}.timer"), "w", encoding="utf-8") as f:
+            f.write(tmr)
+
+    def _parse_systemd_task_files(self, task_id, tf, sf):
+        if not os.path.exists(tf) or not os.path.exists(sf):
+            return None
+        import configparser
+
+        c = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            c.read(tf, encoding="utf-8")
+        except Exception:
+            pass
+
+        s = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            s.read(sf, encoding="utf-8")
+        except Exception:
+            pass
+
+        meta_name = None
+        meta_cmd = None
+        meta_term = None
+        raw_exec_cmd = ""
+        try:
+            with open(sf, "r", encoding="utf-8", errors="ignore") as s_file:
+                for raw_line in s_file:
+                    line = raw_line.strip()
+                    if line.startswith("# X-GSAM-Name="):
+                        meta_name = decode_desktop_value(line.split("=", 1)[1])
+                    elif line.startswith("# X-GSAM-Cmd="):
+                        meta_cmd = decode_desktop_value(line.split("=", 1)[1])
+                    elif line.startswith("# X-GSAM-Terminal="):
+                        meta_term = (line.split("=", 1)[1].strip().lower() == "true")
+                    elif line.startswith("ExecStart="):
+                        cmd_full = unescape_systemd_specifiers(line.split("=", 1)[1].strip())
+                        try:
+                            parts = shlex.split(cmd_full)
+                            if len(parts) >= 4:
+                                raw_exec_cmd = parts[3]
+                        except ValueError:
+                            pass
+        except OSError:
+            return None
+
+        if meta_name is not None:
+            name = meta_name
+        else:
+            desc = unescape_systemd_specifiers(s.get("Unit", "Description", fallback=task_id))
+            name = desc.replace("GSAM Görev: ", "", 1)
+
+        if meta_cmd is not None:
+            cmd = meta_cmd
+            is_terminal = bool(meta_term)
+        else:
+            cmd = raw_exec_cmd
+            is_terminal = False
+            if cmd.startswith("gnome-terminal -- "):
+                cmd = cmd.replace("gnome-terminal -- ", "", 1)
+                is_terminal = True
+
+        t_type, v1, v2, t_desc = "", "", "", _("Bilinmiyor")
+        if c.has_option("Timer", "OnUnitActiveSec"):
+            t_type = "interval"
+            v = c.get("Timer", "OnUnitActiveSec")
+            v1 = "".join(filter(str.isdigit, v)) or "1"
+            v2 = "".join(filter(str.isalpha, v)) or "min"
+            unit_labels = {
+                "s": _("Saniye"), "min": _("Dakika"), "h": _("Saat"),
+                "d": _("Gün"), "w": _("Hafta"), "M": _("Ay"), "y": _("Yıl"),
+            }
+            t_desc = f"{_('Her')} {v1} {unit_labels.get(v2, v2)}"
+        elif c.has_option("Timer", "OnCalendar"):
+            t_type = "calendar"
+            v1 = unescape_systemd_specifiers(c.get("Timer", "OnCalendar"))
+            t_desc = f"{_('Takvim:')} {v1}"
+        elif c.has_option("Timer", "OnBootSec"):
+            t_type = "boot"
+            v1 = c.get("Timer", "OnBootSec").replace("s", "").strip()
+            t_desc = f"{_('Sistem Açılışında (Boot)')} ({v1}s)"
+        elif c.has_option("Timer", "OnStartupSec"):
+            t_type = "login"
+            v1 = c.get("Timer", "OnStartupSec").replace("s", "").strip()
+            t_desc = f"{_('Oturum Açılışında (Login)')} ({v1}s)"
+
+        return {
+            "id": task_id,
+            "name": name,
+            "cmd": cmd,
+            "is_terminal": is_terminal,
+            "type": t_type,
+            "val1": v1,
+            "val2": v2,
+            "trigger_desc": t_desc,
+        }
 
     def on_sched_rem(self, widget):
         if not getattr(self, 'current_sched_paths', []): return

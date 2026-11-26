@@ -359,3 +359,6 @@ msgstr "<b>Разрешение на фон (Lingering)</b>"
 msgid "<b>Klavye Kısayolları</b>"
 msgstr "<b>Горячие клавиши</b>"
 
+
+msgid "Bilinmiyor"
+msgstr "Неизвестно"

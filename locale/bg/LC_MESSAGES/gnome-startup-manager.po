@@ -359,3 +359,6 @@ msgstr "Всеки"
 msgid "Takvim:"
 msgstr "Календар:"
 
+
+msgid "Bilinmiyor"
+msgstr "Неизвестно"

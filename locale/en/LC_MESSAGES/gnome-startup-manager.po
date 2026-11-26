@@ -359,3 +359,6 @@ msgstr "Invalid scheduler configuration."
 msgid "<b>Klavye Kısayolları</b>"
 msgstr "<b>Keyboard Shortcuts</b>"
 
+
+msgid "Bilinmiyor"
+msgstr "Unknown"
