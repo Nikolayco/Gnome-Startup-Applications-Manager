@@ -132,6 +132,120 @@ class DesktopEntryTestCase(unittest.TestCase):
         with open(path) as f:
             self.assertEqual(f.read(), content)
 
+    def test_parse_ignores_desktop_action_subsections(self):
+        path = os.path.join(gsam.AUTOSTART_DIR, "firefox.desktop")
+        with open(path, "w") as f:
+            f.write(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Firefox\n"
+                "Exec=/usr/bin/firefox\n"
+                "Icon=org.mozilla.firefox\n\n"
+                "[Desktop Action new-private-window]\n"
+                "Name=Open a New Private Window\n"
+                "Exec=/usr/bin/firefox --private-window\n"
+            )
+        app = self.mgr.parse_desktop_file(path)
+        self.assertEqual(app.name, "Firefox")
+        self.assertEqual(app.cmd, "/usr/bin/firefox")
+        self.assertEqual(app.icon, "org.mozilla.firefox")
+
+    def test_parse_prefers_localized_name_and_comment(self):
+        path = os.path.join(gsam.SYS_AUTOSTART_DIR, "tracker.desktop")
+        with open(path, "w") as f:
+            f.write(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=File Indexer\n"
+                "Name[tr]=Dosya İndeksleyici\n"
+                "Comment=Index files\n"
+                "Comment[tr]=Dosyaları indeksle\n"
+                "Exec=/usr/libexec/tracker-miner-fs\n"
+            )
+        old_lang = gsam._LANG
+        try:
+            gsam._LANG = "tr"
+            app = self.mgr.parse_desktop_file(path)
+            self.assertEqual(app.name, "Dosya İndeksleyici")
+            self.assertEqual(app.comment, "Dosyaları indeksle")
+        finally:
+            gsam._LANG = old_lang
+
+    def test_write_and_parse_preserves_dotted_and_path_icons(self):
+        app = self.mgr.write_desktop_file(
+            "org.gnome.Calendar.desktop", "Calendar", "gnome-calendar",
+            "GNOME Calendar", False, "normal", 0, True, icon="org.gnome.Calendar",
+        )
+        parsed = self.mgr.parse_desktop_file(os.path.join(gsam.AUTOSTART_DIR, "org.gnome.Calendar.desktop"))
+        self.assertEqual(parsed.icon, "org.gnome.Calendar")
+
+        icon_path = os.path.join(self.tmp, "custom.png")
+        with open(icon_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+        self.mgr.write_desktop_file(
+            "custom-icon.desktop", "Custom", "/usr/bin/true",
+            "", False, "normal", 0, True, icon=icon_path,
+        )
+        parsed_path = self.mgr.parse_desktop_file(os.path.join(gsam.AUTOSTART_DIR, "custom-icon.desktop"))
+        self.assertEqual(parsed_path.icon, icon_path)
+
+    def test_toggle_system_entry_preserves_critical_xdg_keys_without_runner_wrap(self):
+        sys_path = os.path.join(gsam.SYS_AUTOSTART_DIR, "gnome-keyring-secrets.desktop")
+        with open(sys_path, "w") as f:
+            f.write(
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Secret Storage Service\n"
+                "Exec=/usr/bin/gnome-keyring-daemon --start --components=secrets\n"
+                "OnlyShowIn=GNOME;Unity;MATE;\n"
+                "X-GNOME-Autostart-Phase=PreDisplayServer\n"
+                "AutostartCondition=GSettings org.gnome.desktop.background show-desktop-icons\n"
+                "NoDisplay=true\n"
+            )
+        out_path = self.mgr.toggle_desktop_entry("gnome-keyring-secrets.desktop", enabled=False)
+        self.assertEqual(out_path, os.path.join(gsam.AUTOSTART_DIR, "gnome-keyring-secrets.desktop"))
+        with open(out_path) as f:
+            data = f.read()
+        self.assertNotIn("runner.py", data)
+        self.assertIn("OnlyShowIn=GNOME;Unity;MATE;", data)
+        self.assertIn("X-GNOME-Autostart-Phase=PreDisplayServer", data)
+        self.assertIn("AutostartCondition=GSettings org.gnome.desktop.background show-desktop-icons", data)
+        self.assertIn("X-GNOME-Autostart-enabled=false", data)
+        self.assertIn("Hidden=true", data)
+        self.assertFalse(self.mgr.parse_desktop_file(out_path).enabled)
+
+        # Re-enabling preserves everything too
+        self.mgr.toggle_desktop_entry("gnome-keyring-secrets.desktop", enabled=True)
+        self.assertTrue(self.mgr.parse_desktop_file(out_path).enabled)
+
+    def test_generate_unique_desktop_filename_avoids_collisions_and_empty_slugs(self):
+        first = gsam.generate_unique_desktop_filename("Yedekleme Aracı", gsam.AUTOSTART_DIR, gsam.SYS_AUTOSTART_DIR)
+        self.assertEqual(first, "yedekleme-aracı.desktop")
+        with open(os.path.join(gsam.AUTOSTART_DIR, first), "w") as f:
+            f.write("[Desktop Entry]\n")
+        second = gsam.generate_unique_desktop_filename("Yedekleme Aracı", gsam.AUTOSTART_DIR, gsam.SYS_AUTOSTART_DIR)
+        self.assertEqual(second, "yedekleme-aracı-2.desktop")
+
+        fallback = gsam.generate_unique_desktop_filename("/// ... !!!", gsam.AUTOSTART_DIR, gsam.SYS_AUTOSTART_DIR)
+        self.assertEqual(fallback, "startup-item.desktop")
+
+    def test_cleanup_entry_artifacts_removes_orphan_script_pid_and_log(self):
+        os.makedirs(os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "pids"), exist_ok=True)
+        os.makedirs(os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "logs"), exist_ok=True)
+        script = os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "demo.sh")
+        runner = os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "runner.py")
+        pid_f = os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "pids", "demo.desktop.pid")
+        log_f = os.path.join(gsam.CUSTOM_SCRIPTS_DIR, "logs", "demo.desktop.log")
+        for p in (script, runner, pid_f, log_f):
+            with open(p, "w") as f:
+                f.write("x")
+
+        gsam.cleanup_entry_artifacts("demo.desktop", cmd=script, scripts_dir=gsam.CUSTOM_SCRIPTS_DIR)
+        self.assertFalse(os.path.exists(script))
+        self.assertFalse(os.path.exists(pid_f))
+        self.assertFalse(os.path.exists(log_f))
+        self.assertTrue(os.path.exists(runner))
+
 
 class DesktopValueEscapingTestCase(unittest.TestCase):
     def test_encode_decode_roundtrip(self):

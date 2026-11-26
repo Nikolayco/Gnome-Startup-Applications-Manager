@@ -339,8 +339,57 @@ if lf:
 """
 
 
+def generate_unique_desktop_filename(name, autostart_dir=None, sys_autostart_dir=None):
+    """Create a collision-free, Unicode-safe .desktop filename for a new startup item."""
+    autostart_dir = autostart_dir or AUTOSTART_DIR
+    sys_autostart_dir = sys_autostart_dir or SYS_AUTOSTART_DIR
+
+    slug = re.sub(r"[^\w\-]+", "-", (name or "").strip().lower(), flags=re.UNICODE).strip("-_.")
+    if not slug or slug.startswith("gsam-"):
+        slug = "startup-item"
+
+    candidate = f"{slug}.desktop"
+    idx = 2
+    while (
+        (autostart_dir and os.path.exists(os.path.join(autostart_dir, candidate)))
+        or (sys_autostart_dir and os.path.exists(os.path.join(sys_autostart_dir, candidate)))
+    ):
+        candidate = f"{slug}-{idx}.desktop"
+        idx += 1
+    return candidate
+
+
+def cleanup_entry_artifacts(identifier, cmd="", scripts_dir=None):
+    """Delete orphan .pid, .log, and GSAM-owned inline .sh files when an item is removed."""
+    scripts_dir = os.path.abspath(scripts_dir or CUSTOM_SCRIPTS_DIR)
+    stem = identifier[:-8] if identifier.endswith(".desktop") else identifier
+
+    candidates = [
+        os.path.join(scripts_dir, "pids", f"{identifier}.pid"),
+        os.path.join(scripts_dir, "pids", f"{stem}.pid"),
+        os.path.join(scripts_dir, "logs", f"{identifier}.log"),
+        os.path.join(scripts_dir, "logs", f"{stem}.log"),
+        os.path.join(scripts_dir, f"{stem}.sh"),
+    ]
+    if cmd:
+        clean_cmd = cmd.strip().strip('"').strip("'")
+        abs_cmd = os.path.abspath(clean_cmd)
+        if (
+            abs_cmd.startswith(scripts_dir + os.sep)
+            and os.path.basename(abs_cmd) not in ("runner.py", "minimize_wrapper.sh")
+        ):
+            candidates.append(abs_cmd)
+
+    for p in candidates:
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
 class AutostartApp:
-    def __init__(self, filename, name, cmd, comment, hidden, is_sys, path, icon, terminal, delay, term_size="normal"):
+    def __init__(self, filename, name, cmd, comment, hidden, is_sys, path, icon, terminal, delay, term_size="normal", extra_keys=None):
         self.filename = filename
         self.name = name
         self.cmd = cmd
@@ -348,11 +397,12 @@ class AutostartApp:
         self.hidden = hidden
         self.is_sys = is_sys
         self.path = path
-        self.icon = icon
+        self.icon = icon or "application-x-executable"
         self.terminal = terminal
         self.delay = delay
         self.enabled = not hidden
         self.term_size = term_size
+        self.extra_keys = dict(extra_keys) if extra_keys else {}
 
 class CmdTextView(Gtk.ScrolledWindow):
     def __init__(self):
@@ -1736,32 +1786,163 @@ class AutostartManager(Gtk.Window):
 
     def on_app_toggled(self, widget, path, filter_model):
         treeiter = filter_model.get_iter(path)
-        self.write_desktop_file(filter_model[treeiter][7], filter_model[treeiter][2], filter_model[treeiter][3], filter_model[treeiter][4], filter_model[treeiter][8], filter_model[treeiter][10], filter_model[treeiter][9], not filter_model[treeiter][1])
+        self.toggle_desktop_entry(filter_model[treeiter][7], not filter_model[treeiter][1])
         self.load_apps()
 
+    def toggle_desktop_entry(self, filename, enabled):
+        """Toggle Hidden / X-GNOME-Autostart-enabled in-place without clobbering
+        foreign/system keys (OnlyShowIn, AutostartCondition, X-GNOME-Autostart-Phase)
+        or wrapping system daemons in runner.py."""
+        os.makedirs(AUTOSTART_DIR, exist_ok=True)
+        user_path = os.path.join(AUTOSTART_DIR, filename)
+        sys_path = os.path.join(SYS_AUTOSTART_DIR, filename)
+        src_path = user_path if os.path.exists(user_path) else sys_path
+
+        lines = []
+        if os.path.exists(src_path):
+            try:
+                with open(src_path, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()
+            except OSError:
+                lines = []
+
+        en_str = "true" if enabled else "false"
+        hidden_str = "false" if enabled else "true"
+
+        if not lines:
+            content = (
+                f"[Desktop Entry]\nType=Application\nName={filename.replace('.desktop', '')}\n"
+                f"Hidden={hidden_str}\nX-GNOME-Autostart-enabled={en_str}\n"
+            )
+            with open(user_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            return user_path
+
+        out_lines = []
+        in_desktop_entry = False
+        saw_desktop_entry = False
+        wrote_hidden = False
+        wrote_enabled = False
+
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_desktop_entry:
+                    if not wrote_hidden:
+                        out_lines.append(f"Hidden={hidden_str}\n")
+                        wrote_hidden = True
+                    if not wrote_enabled:
+                        out_lines.append(f"X-GNOME-Autostart-enabled={en_str}\n")
+                        wrote_enabled = True
+                in_desktop_entry = (stripped == "[Desktop Entry]")
+                if in_desktop_entry:
+                    saw_desktop_entry = True
+                out_lines.append(line)
+                continue
+
+            if in_desktop_entry:
+                low = stripped.lower()
+                if low.startswith("hidden="):
+                    if not wrote_hidden:
+                        out_lines.append(f"Hidden={hidden_str}\n")
+                        wrote_hidden = True
+                    continue
+                if low.startswith("x-gnome-autostart-enabled="):
+                    if not wrote_enabled:
+                        out_lines.append(f"X-GNOME-Autostart-enabled={en_str}\n")
+                        wrote_enabled = True
+                    continue
+            out_lines.append(line)
+
+        if saw_desktop_entry and in_desktop_entry:
+            if out_lines and not out_lines[-1].endswith("\n"):
+                out_lines[-1] += "\n"
+            if not wrote_hidden:
+                out_lines.append(f"Hidden={hidden_str}\n")
+            if not wrote_enabled:
+                out_lines.append(f"X-GNOME-Autostart-enabled={en_str}\n")
+        elif not saw_desktop_entry:
+            out_lines.insert(0, "[Desktop Entry]\n")
+            out_lines.append(f"Hidden={hidden_str}\nX-GNOME-Autostart-enabled={en_str}\n")
+
+        with open(user_path, "w", encoding="utf-8") as f:
+            f.writelines(out_lines)
+        return user_path
+
     def parse_desktop_file(self, path):
-        name = os.path.basename(path).replace(".desktop", "")
-        cmd, comment, hidden, icon, terminal, delay, term_size = "", "", False, "application-x-executable", False, 0, "normal"
+        default_name = os.path.basename(path).replace(".desktop", "")
+        raw_name = default_name
+        localized_name = None
+        cmd, raw_comment, localized_comment = "", "", None
+        hidden, icon, terminal, delay, term_size = False, "application-x-executable", False, 0, "normal"
         gsam_cmd, gsam_terminal, gsam_term_size = None, None, None
+        extra_keys = {}
+        preserved_key_names = (
+            "OnlyShowIn", "NotShowIn", "Path", "StartupNotify",
+            "NoDisplay", "AutostartCondition", "X-GNOME-Autostart-Phase",
+        )
+        lang_code = (_LANG or "en").lower()
+
         try:
-            with open(path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line.startswith("Name="): name = line.split("=", 1)[1]
-                    elif line.startswith("Exec="): cmd = line.split("=", 1)[1]
-                    elif line.startswith("Comment="): comment = line.split("=", 1)[1]
-                    elif line.startswith("Icon="): icon = line.split("=", 1)[1]
-                    elif line.startswith("X-GNOME-Autostart-Delay="):
-                        try: delay = int(line.split("=", 1)[1])
-                        except: pass
-                    elif line.lower().startswith("terminal=true"): terminal = True
-                    elif line.startswith("Hidden=true") or line.startswith("X-GNOME-Autostart-enabled=false"):
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                in_desktop_entry = None  # None before first header so headerless snippets still parse
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("[") and line.endswith("]"):
+                        in_desktop_entry = (line == "[Desktop Entry]")
+                        continue
+                    if in_desktop_entry is False:
+                        continue
+                    if "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    key_s = key.strip()
+                    low_key = key_s.lower()
+
+                    if key_s == "Name":
+                        raw_name = val
+                    elif key_s.startswith("Name[") and key_s.endswith("]"):
+                        tag = key_s[5:-1].split("@")[0].split(".")[0].lower()
+                        if tag == lang_code or tag.split("_")[0] == lang_code:
+                            if localized_name is None or tag == lang_code:
+                                localized_name = val
+                    elif key_s == "Exec":
+                        cmd = val
+                    elif key_s == "Comment":
+                        raw_comment = val
+                    elif key_s.startswith("Comment[") and key_s.endswith("]"):
+                        tag = key_s[8:-1].split("@")[0].split(".")[0].lower()
+                        if tag == lang_code or tag.split("_")[0] == lang_code:
+                            if localized_comment is None or tag == lang_code:
+                                localized_comment = val
+                    elif key_s == "Icon":
+                        icon = val.strip() or "application-x-executable"
+                    elif key_s == "X-GNOME-Autostart-Delay":
+                        try:
+                            delay = int(val.strip())
+                        except ValueError:
+                            pass
+                    elif low_key == "terminal" and val.strip().lower() == "true":
+                        terminal = True
+                    elif (low_key == "hidden" and val.strip().lower() == "true") or (
+                        low_key == "x-gnome-autostart-enabled" and val.strip().lower() == "false"
+                    ):
                         hidden = True
-                    elif line.startswith("X-GSAM-Cmd="): gsam_cmd = line.split("=", 1)[1]
-                    elif line.startswith("X-GSAM-Terminal="): gsam_terminal = line.split("=", 1)[1]
-                    elif line.startswith("X-GSAM-TermSize="): gsam_term_size = line.split("=", 1)[1]
-        except: pass
-        if "/" in icon or "." in icon: icon = "application-x-executable"
+                    elif key_s == "X-GSAM-Cmd":
+                        gsam_cmd = val
+                    elif key_s == "X-GSAM-Terminal":
+                        gsam_terminal = val.strip().lower()
+                    elif key_s == "X-GSAM-TermSize":
+                        gsam_term_size = val.strip()
+                    elif key_s in preserved_key_names:
+                        extra_keys[key_s] = val
+        except Exception:
+            pass
+
+        name = localized_name if localized_name else raw_name
+        comment = localized_comment if localized_comment is not None else raw_comment
 
         if gsam_cmd is not None:
             # Reliable path: the command was stashed verbatim when this entry was
@@ -1856,7 +2037,10 @@ class AutostartManager(Gtk.Window):
                         except: break
                     break
         is_sys_actual = os.path.exists(os.path.join(SYS_AUTOSTART_DIR, os.path.basename(path)))
-        return AutostartApp(os.path.basename(path), name, cmd, comment, hidden, is_sys_actual, path, icon, terminal, delay, term_size)
+        return AutostartApp(
+            os.path.basename(path), name, cmd, comment, hidden, is_sys_actual,
+            path, icon, terminal, delay, term_size, extra_keys=extra_keys,
+        )
 
     def load_apps(self):
         self.store_user.clear()
@@ -1937,59 +2121,81 @@ class AutostartManager(Gtk.Window):
             except Exception:
                 continue
 
-    def write_desktop_file(self, filename, name, cmd, comment, terminal, term_size, delay, enabled, icon="application-x-executable"):
+    def write_desktop_file(self, filename, name, cmd, comment, terminal, term_size, delay, enabled, icon="application-x-executable", extra_keys=None):
+        os.makedirs(AUTOSTART_DIR, exist_ok=True)
         path = os.path.join(AUTOSTART_DIR, filename)
-        
+
+        if extra_keys is None:
+            src_existing = path if os.path.exists(path) else os.path.join(SYS_AUTOSTART_DIR, filename)
+            if os.path.exists(src_existing):
+                try:
+                    extra_keys = self.parse_desktop_file(src_existing).extra_keys
+                except Exception:
+                    extra_keys = {}
+            else:
+                extra_keys = {}
+
         pid_dir = os.path.join(CUSTOM_SCRIPTS_DIR, "pids")
         os.makedirs(pid_dir, exist_ok=True)
         pid_file = os.path.join(pid_dir, f"{filename}.pid")
         runner_path = os.path.join(CUSTOM_SCRIPTS_DIR, "runner.py")
-        
-        safe_name = "".join([c for c in name if c.isalnum()])
-        
+
+        safe_name = "".join([c for c in name if c.isalnum()]) or "GSAM"
+
         if terminal and term_size == "minimize":
             wrapper_path = os.path.join(CUSTOM_SCRIPTS_DIR, "minimize_wrapper.sh")
-            base_cmd = f"{wrapper_path} 'MINIMIZE_{safe_name}' {cmd}"
+            base_cmd = f"{shlex.quote(wrapper_path)} 'MINIMIZE_{safe_name}' {cmd}"
         else:
             base_cmd = cmd
-            
+
         log_dir = os.path.join(CUSTOM_SCRIPTS_DIR, "logs")
         os.makedirs(log_dir, exist_ok=True)
         log_file = os.path.join(log_dir, f"{filename}.log")
-        import shlex
         terminal_flag = "1" if terminal else "0"
         runner_exec = f'python3 {shlex.quote(runner_path)} {shlex.quote(pid_file)} {shlex.quote(base_cmd)} {shlex.quote(log_file)} {terminal_flag}'
-        
+
         if terminal:
-            import shutil
             term = "gnome-terminal"
             if not shutil.which("gnome-terminal"):
-                if shutil.which("x-terminal-emulator"): term = "x-terminal-emulator"
-                elif shutil.which("xfce4-terminal"): term = "xfce4-terminal"
-                elif shutil.which("xterm"): term = "xterm"
-                
-            if term == "gnome-terminal":
-                if term_size == "maximize":
+                for candidate in ("ptyxis", "kgx", "x-terminal-emulator", "xfce4-terminal", "xterm"):
+                    if shutil.which(candidate):
+                        term = candidate
+                        break
+
+            if term in ("gnome-terminal", "ptyxis", "kgx"):
+                if term == "gnome-terminal" and term_size == "maximize":
                     final_cmd = f"gnome-terminal --maximize -- {runner_exec}"
-                elif term_size == "minimize":
+                elif term == "gnome-terminal" and term_size == "minimize":
                     final_cmd = f'gnome-terminal --title="MINIMIZE_{safe_name}" -- {runner_exec}'
+                elif term == "ptyxis" and term_size == "maximize":
+                    final_cmd = f"ptyxis --maximize -- {runner_exec}"
                 else:
-                    final_cmd = f"gnome-terminal -- {runner_exec}"
+                    final_cmd = f"{term} -- {runner_exec}"
             else:
-                final_cmd = f"{term} -e \"{runner_exec}\""
+                final_cmd = f'{term} -e "{runner_exec}"'
         else:
             final_cmd = runner_exec
-                
+
+        icon_val = (icon or "application-x-executable").strip()
         en_str = "true" if enabled else "false"
         hidden_str = "false" if enabled else "true"
-        content = f"[Desktop Entry]\nType=Application\nName={name}\nExec={final_cmd}\nComment={comment}\nIcon={icon}\nTerminal=false\nHidden={hidden_str}\nX-GNOME-Autostart-enabled={en_str}\n"
-        if delay > 0: content += f"X-GNOME-Autostart-Delay={delay}\n"
-        # Stash the original command/settings verbatim so parse_desktop_file()
-        # never has to reverse-engineer them from the wrapped Exec= line.
+        clean_name = name.replace("\n", " ").strip()
+        clean_comment = (comment or "").replace("\n", " ").strip()
+        content = (
+            f"[Desktop Entry]\nType=Application\nName={clean_name}\nExec={final_cmd}\n"
+            f"Comment={clean_comment}\nIcon={icon_val}\nTerminal=false\n"
+            f"Hidden={hidden_str}\nX-GNOME-Autostart-enabled={en_str}\n"
+        )
+        if delay > 0:
+            content += f"X-GNOME-Autostart-Delay={delay}\n"
+        for k, v in (extra_keys or {}).items():
+            if k in ("OnlyShowIn", "NotShowIn", "Path", "StartupNotify"):
+                content += f"{k}={v}\n"
         content += f"X-GSAM-Cmd={encode_desktop_value(cmd)}\n"
         content += f"X-GSAM-Terminal={'true' if terminal else 'false'}\n"
-        content += f"X-GSAM-TermSize={term_size}\n"
-        with open(path, 'w', encoding='utf-8') as f: f.write(content)
+        content += f"X-GSAM-TermSize={term_size or 'normal'}\n"
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content)
 
     def save_custom_script(self, filename, code):
         script_path = os.path.join(CUSTOM_SCRIPTS_DIR, filename.replace('.desktop', '.sh'))
