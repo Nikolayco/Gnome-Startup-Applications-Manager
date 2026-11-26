@@ -1,46 +1,36 @@
 #!/bin/bash
+set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$HOME/.local/share/applications"
+DATA_DIR="$HOME/.local/share/Gnome-Startup-Applications-Manager"
 
 echo "Kuruluyor / Installing GNOME Startup Applications Manager..."
 echo ""
 
-# Sürümü belirle
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    # Git reposu içindeyse dosyanın commit saatini veya mtime'ı al
-    if [ -n "$(git status --porcelain -- baslangic-yoneticisi.py)" ]; then
-        VER=$(date -r baslangic-yoneticisi.py +v%y%m%d.%H%M%S)
-    else
-        TS=$(git log -1 --format=%ct -- baslangic-yoneticisi.py)
-        if [ -n "$TS" ]; then
-            VER=$(date -d @"$TS" +v%y%m%d.%H%M%S)
-        else
-            VER=$(date -r baslangic-yoneticisi.py +v%y%m%d.%H%M%S)
-        fi
-    fi
-else
-    VER=$(date -r baslangic-yoneticisi.py +v%y%m%d.%H%M%S)
-fi
+# Sürümü doğrudan Python motorundan tek kaynaktan al
+VER="$(python3 "$SCRIPT_DIR/baslangic-yoneticisi.py" --version)"
 
 # Binary
 mkdir -p "$BIN_DIR"
-cp baslangic-yoneticisi.py "$BIN_DIR/baslangic-yoneticisi"
+cp "$SCRIPT_DIR/baslangic-yoneticisi.py" "$BIN_DIR/baslangic-yoneticisi"
 chmod +x "$BIN_DIR/baslangic-yoneticisi"
 
-# Versiyonu yerel dosyaya GÖM!
+# Versiyonu kurulu dosyaya göm (her açılışta git çağrısını önler)
 sed -i "s/VERSION = \"AUTO_VERSION\"/VERSION = \"$VER\"/g" "$BIN_DIR/baslangic-yoneticisi"
 
 echo "✓ Uygulama yüklendi (Sürüm: $VER)."
 
-# Çeviri dosyaları (locale/<dil>/LC_MESSAGES/*.mo)
-rm -rf "$BIN_DIR/locale"
-cp -r locale "$BIN_DIR/locale"
+# Çeviri dosyaları (XDG standart veri dizinine kur + eski ~/.local/bin/locale kalıntısını temizle)
+rm -rf "$BIN_DIR/locale" "$DATA_DIR/locale"
+mkdir -p "$DATA_DIR"
+cp -r "$SCRIPT_DIR/locale" "$DATA_DIR/locale"
 echo "✓ Çeviri dosyaları kuruldu."
 
 # .desktop
 mkdir -p "$APPS_DIR"
-cp baslangic-yoneticisi.desktop "$APPS_DIR/baslangic-yoneticisi.desktop"
+cp "$SCRIPT_DIR/baslangic-yoneticisi.desktop" "$APPS_DIR/baslangic-yoneticisi.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 echo "✓ Uygulama kısayolu oluşturuldu (App Grid)."
 

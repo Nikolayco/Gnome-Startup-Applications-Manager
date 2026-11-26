@@ -1,17 +1,27 @@
 #!/bin/bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 echo "Kaldırılıyor / Uninstalling GNOME Startup Applications Manager..."
 echo ""
+
+# Kullanıcının kendi eklediği başlangıç öğelerinin runner.py silindikten sonra da
+# çalışmaya devam etmesi için GSAM sarmalayıcılarını güvenli biçimde çöz:
+if [ -x "$HOME/.local/bin/baslangic-yoneticisi" ]; then
+    "$HOME/.local/bin/baslangic-yoneticisi" --unwrap-autostart 2>/dev/null || true
+elif [ -f "$SCRIPT_DIR/baslangic-yoneticisi.py" ]; then
+    python3 "$SCRIPT_DIR/baslangic-yoneticisi.py" --unwrap-autostart 2>/dev/null || true
+fi
 
 # Uygulama binary
 rm -f "$HOME/.local/bin/baslangic-yoneticisi"
 echo "✓ Uygulama dosyası kaldırıldı."
 
-# Çeviri dosyaları
+# Çeviri dosyaları (hem eski hem yeni konum)
 rm -rf "$HOME/.local/bin/locale"
 echo "✓ Çeviri dosyaları kaldırıldı."
 
-# Uygulama verisi (PID, settings, runner.py, logs)
+# Uygulama verisi (PID, settings, runner.py, logs, locale)
 rm -rf "$HOME/.local/share/Gnome-Startup-Applications-Manager/"
 echo "✓ Uygulama verileri kaldırıldı."
 
@@ -21,17 +31,17 @@ echo "✓ Uygulama başlatıcısı kaldırıldı."
 
 # Zamanlayıcı (systemd user timers/services created by the app)
 for f in "$HOME/.config/systemd/user/gsam-"*.timer "$HOME/.config/systemd/user/gsam-"*.service; do
-    [ -f "$f" ] && systemctl --user disable --now "$(basename "$f")" 2>/dev/null
+    [ -f "$f" ] && systemctl --user disable --now "$(basename "$f")" 2>/dev/null || true
     rm -f "$f"
 done
-systemctl --user daemon-reload 2>/dev/null
+systemctl --user daemon-reload 2>/dev/null || true
 echo "✓ Zamanlanmış görevler kaldırıldı."
 
-# Autostart entries created by the app
+# Uygulamanın kendi tray autostart girdisi
 rm -f "$HOME/.config/autostart/gsam-"*.desktop
-echo "✓ Autostart girdileri kaldırıldı."
+echo "✓ Autostart girdileri temizlendi."
 
 echo ""
 echo "✅ Tamamlandı! / Uninstallation complete!"
-echo "   Kendi eklediğiniz başlangıç uygulamaları silinmedi."
-echo "   Your own startup entries were NOT removed."
+echo "   Kendi eklediğiniz başlangıç uygulamaları korunarak bağımsız hale getirildi."
+echo "   Your own startup entries were preserved as standalone commands."

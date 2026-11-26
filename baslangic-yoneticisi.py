@@ -1,42 +1,127 @@
 #!/usr/bin/env python3
+import datetime
+import gettext
+import glob
 import os
 import re
-import glob
 import shlex
+import shutil
 import subprocess
-import gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib, Gio, GdkPixbuf, Gdk
+import sys
 
-_LANG = os.environ.get("LANG", "en").split("_")[0]
+AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
+SYS_AUTOSTART_DIR = "/etc/xdg/autostart"
+DATA_DIR = os.path.expanduser("~/.local/share/Gnome-Startup-Applications-Manager")
+CUSTOM_SCRIPTS_DIR = os.path.join(DATA_DIR, "scripts")
+PRESERVED_SCRIPTS_DIR = os.path.expanduser("~/.local/share/autostart-scripts")
+APP_ICON = "system-run"
+SYSTEMD_USER_DIR = os.path.expanduser("~/.config/systemd/user")
+
+RUNTIME_REPO_PATHS = (
+    "baslangic-yoneticisi.py",
+    "baslangic-yoneticisi.desktop",
+    "install.sh",
+    "uninstall.sh",
+    "locale",
+)
+
+
+def _iter_runtime_files(repo_dir, script_path):
+    files = []
+    for rel in RUNTIME_REPO_PATHS:
+        target = os.path.join(repo_dir, rel)
+        if os.path.isfile(target):
+            files.append(target)
+        elif os.path.isdir(target):
+            for root, _dirs, fnames in os.walk(target):
+                for fn in fnames:
+                    files.append(os.path.join(root, fn))
+    if script_path and os.path.isfile(script_path) and script_path not in files:
+        files.append(script_path)
+    return files
+
+
+def compute_version(repo_dir=None, script_path=None):
+    """Compute vYYMMDD.HHMMSS across all runtime files in the repository."""
+    if script_path is None:
+        script_path = os.path.abspath(__file__)
+    if repo_dir is None:
+        repo_dir = os.path.dirname(script_path)
+
+    runtime_files = _iter_runtime_files(repo_dir, script_path)
+    existing_rels = [
+        rel for rel in RUNTIME_REPO_PATHS
+        if os.path.exists(os.path.join(repo_dir, rel))
+    ]
+
+    mtime = None
+    try:
+        git_check = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, cwd=repo_dir, timeout=2,
+        )
+        if git_check.returncode == 0 and existing_rels:
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--", *existing_rels],
+                capture_output=True, text=True, cwd=repo_dir, timeout=2,
+            )
+            if status.returncode == 0 and status.stdout.strip():
+                if runtime_files:
+                    mtime = max(os.path.getmtime(p) for p in runtime_files)
+            else:
+                res = subprocess.run(
+                    ["git", "log", "-1", "--format=%ct", "--", *existing_rels],
+                    capture_output=True, text=True, cwd=repo_dir, timeout=2,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    mtime = int(res.stdout.strip())
+    except Exception:
+        mtime = None
+
+    if mtime is None:
+        try:
+            if runtime_files:
+                mtime = max(os.path.getmtime(p) for p in runtime_files)
+            else:
+                mtime = os.path.getmtime(script_path)
+        except Exception:
+            return "Unknown"
+
+    try:
+        return datetime.datetime.fromtimestamp(mtime).strftime("v%y%m%d.%H%M%S")
+    except Exception:
+        return "Unknown"
+
 
 VERSION = "AUTO_VERSION"
 if VERSION == "AUTO_VERSION":
-    try:
-        import os, datetime, subprocess
-        repo_dir = os.path.dirname(os.path.abspath(__file__))
-        status = subprocess.run(["git", "status", "--porcelain", "--", __file__], capture_output=True, text=True, cwd=repo_dir)
-        if status.returncode == 0 and status.stdout.strip():
-            mtime = os.path.getmtime(__file__)
-        else:
-            res = subprocess.run(["git", "log", "-1", "--format=%ct", "--", __file__], capture_output=True, text=True, cwd=repo_dir)
-            if res.returncode == 0 and res.stdout.strip():
-                mtime = int(res.stdout.strip())
-            else:
-                mtime = os.path.getmtime(__file__)
-        VERSION = datetime.datetime.fromtimestamp(mtime).strftime("v%y%m%d.%H%M%S")
-    except:
-        try:
-            import os, datetime
-            VERSION = datetime.datetime.fromtimestamp(os.path.getmtime(__file__)).strftime("v%y%m%d.%H%M%S")
-        except:
-            VERSION = "Unknown"
+    VERSION = compute_version()
 
 
-import gettext
+def detect_language(env=None):
+    """Resolve user language ('tr', 'ru', 'bg', or 'en') from standard POSIX env vars."""
+    if env is None:
+        env = os.environ
+    for key in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        raw = (env.get(key) or "").strip()
+        if not raw:
+            continue
+        first = raw.split(":")[0].strip()
+        first = first.split("@")[0].split(".")[0].split("_")[0].lower()
+        if first in ("c", "posix", ""):
+            continue
+        if first in ("tr", "ru", "bg", "en"):
+            return first
+        return "en"
+    return "en"
+
+
+_LANG = detect_language()
 
 _GETTEXT_DOMAIN = "gnome-startup-manager"
-_LOCALE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locale")
+_SCRIPT_LOCALE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locale")
+_SHARE_LOCALE_DIR = os.path.join(DATA_DIR, "locale")
+_LOCALE_DIR = _SCRIPT_LOCALE_DIR if os.path.isdir(_SCRIPT_LOCALE_DIR) else _SHARE_LOCALE_DIR
 _GETTEXT_LANG = _LANG if _LANG in ("ru", "bg") else "en"
 try:
     _translation = gettext.translation(_GETTEXT_DOMAIN, localedir=_LOCALE_DIR, languages=[_GETTEXT_LANG], fallback=True)
@@ -48,24 +133,6 @@ def _(text):
     if _LANG == "tr":
         return text
     return _translation.gettext(text)
-
-
-
-try:
-    gi.require_version('AyatanaAppIndicator3', '0.1')
-    from gi.repository import AyatanaAppIndicator3 as AppIndicator3
-except ValueError:
-    try:
-        gi.require_version('AppIndicator3', '0.1')
-        from gi.repository import AppIndicator3
-    except ValueError:
-        AppIndicator3 = None
-
-AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
-SYS_AUTOSTART_DIR = "/etc/xdg/autostart"
-CUSTOM_SCRIPTS_DIR = os.path.expanduser("~/.local/share/Gnome-Startup-Applications-Manager/scripts")
-APP_ICON = "system-run"
-SYSTEMD_USER_DIR = os.path.expanduser("~/.config/systemd/user")
 
 
 def encode_desktop_value(text):
@@ -91,6 +158,137 @@ def decode_desktop_value(text):
         out.append(text[i])
         i += 1
     return "".join(out)
+
+
+def unwrap_gsam_autostart_entries(autostart_dir=None, scripts_dir=None, preserved_scripts_dir=None):
+    """Convert GSAM-wrapped user .desktop files back to standalone XDG entries
+    before uninstallation so user startup items keep working without runner.py."""
+    autostart_dir = autostart_dir or AUTOSTART_DIR
+    scripts_dir = os.path.abspath(scripts_dir or CUSTOM_SCRIPTS_DIR)
+    preserved_scripts_dir = preserved_scripts_dir or PRESERVED_SCRIPTS_DIR
+
+    if not os.path.isdir(autostart_dir):
+        return 0
+
+    for gsam_own in glob.glob(os.path.join(autostart_dir, "gsam-*.desktop")):
+        try:
+            os.remove(gsam_own)
+        except OSError:
+            pass
+
+    unwrapped = 0
+    for path in glob.glob(os.path.join(autostart_dir, "*.desktop")):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+
+        gsam_cmd = None
+        gsam_term = False
+        for line in lines:
+            s = line.strip()
+            if s.startswith("X-GSAM-Cmd="):
+                gsam_cmd = decode_desktop_value(s.split("=", 1)[1])
+            elif s.startswith("X-GSAM-Terminal="):
+                gsam_term = (s.split("=", 1)[1].strip().lower() == "true")
+
+        if gsam_cmd is None:
+            continue
+
+        # Relocate inline custom scripts so removing scripts_dir doesn't break them
+        cmd_stripped = gsam_cmd.strip().strip('"').strip("'")
+        if os.path.abspath(cmd_stripped).startswith(scripts_dir + os.sep) and os.path.isfile(cmd_stripped):
+            base = os.path.basename(cmd_stripped)
+            if base not in ("runner.py", "minimize_wrapper.sh"):
+                os.makedirs(preserved_scripts_dir, exist_ok=True)
+                dest = os.path.join(preserved_scripts_dir, base)
+                shutil.copy2(cmd_stripped, dest)
+                os.chmod(dest, 0o755)
+                gsam_cmd = shlex.quote(dest) if " " in dest else dest
+
+        # Desktop Exec= cannot contain literal newlines; wrap multiline commands via bash -c
+        if "\n" in gsam_cmd:
+            exec_val = f"bash -c {shlex.quote(gsam_cmd)}"
+        else:
+            exec_val = gsam_cmd
+
+        new_lines = []
+        wrote_exec = False
+        wrote_term = False
+        in_desktop_entry = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_desktop_entry = (stripped == "[Desktop Entry]")
+            if in_desktop_entry:
+                if stripped.startswith(("X-GSAM-Cmd=", "X-GSAM-Terminal=", "X-GSAM-TermSize=")):
+                    continue
+                if stripped.startswith("Exec="):
+                    new_lines.append(f"Exec={exec_val}\n")
+                    wrote_exec = True
+                    continue
+                if stripped.lower().startswith("terminal="):
+                    new_lines.append(f"Terminal={'true' if gsam_term else 'false'}\n")
+                    wrote_term = True
+                    continue
+            new_lines.append(line)
+
+        if not wrote_exec:
+            new_lines.append(f"Exec={exec_val}\n")
+        if not wrote_term:
+            new_lines.append(f"Terminal={'true' if gsam_term else 'false'}\n")
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+            unwrapped += 1
+        except OSError:
+            continue
+
+    return unwrapped
+
+
+def _handle_pre_gui_cli(argv):
+    if "--version" in argv or "-v" in argv:
+        print(VERSION)
+        return 0
+    if "--help" in argv or "-h" in argv:
+        print(
+            f"GNOME Startup Applications Manager ({VERSION})\n\n"
+            "Usage: baslangic-yoneticisi [OPTIONS]\n\n"
+            "Options:\n"
+            "  --tray               Start minimized in the system tray\n"
+            "  --unwrap-autostart   Restore GSAM-wrapped .desktop entries to standalone commands\n"
+            "  -v, --version        Print version and exit\n"
+            "  -h, --help           Show this help message and exit"
+        )
+        return 0
+    if "--unwrap-autostart" in argv:
+        unwrap_gsam_autostart_entries()
+        return 0
+    return None
+
+
+if __name__ == "__main__":
+    _cli_rc = _handle_pre_gui_cli(sys.argv[1:])
+    if _cli_rc is not None:
+        sys.exit(_cli_rc)
+
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib, Gio, GdkPixbuf, Gdk
+
+try:
+    gi.require_version('AyatanaAppIndicator3', '0.1')
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator3
+except ValueError:
+    try:
+        gi.require_version('AppIndicator3', '0.1')
+        from gi.repository import AppIndicator3
+    except ValueError:
+        AppIndicator3 = None
+
 
 
 MINIMIZE_WRAPPER_SH_SOURCE = """#!/bin/bash
