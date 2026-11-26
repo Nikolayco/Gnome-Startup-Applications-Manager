@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -292,51 +293,338 @@ except ValueError:
 
 
 MINIMIZE_WRAPPER_SH_SOURCE = """#!/bin/bash
-TITLE=$1
+TITLE="$1"
 shift
-for i in {1..30}; do
-    WID=$(xdotool search --name "$TITLE" | head -1)
-    if [ -n "$WID" ]; then
-        xdotool windowminimize $WID
-        if xprop -id $WID | grep -q _NET_WM_STATE_HIDDEN; then
-            break
-        fi
-    fi
-    sleep 0.1
-done
-eval "$@"
+if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] && [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null 2>&1; then
+    (
+        for _ in $(seq 1 30); do
+            WID=$(xdotool search --name "$TITLE" 2>/dev/null | head -1)
+            if [ -n "$WID" ]; then
+                xdotool windowminimize "$WID" 2>/dev/null || true
+                if ! command -v xprop >/dev/null 2>&1 || xprop -id "$WID" 2>/dev/null | grep -q _NET_WM_STATE_HIDDEN; then
+                    break
+                fi
+            fi
+            sleep 0.1
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+exec "$@"
 """
 
 # Written to CUSTOM_SCRIPTS_DIR/runner.py and executed as a subprocess. It
-# tracks the launched command's PID (for the Start/Stop buttons) and, unless
-# launched inside a terminal, redirects its output to a per-app log file.
+# tracks the launched command's PID (for Start/Stop and recursive CPU/RAM) and
+# writes bounded, timestamped start/exit logs without breaking interactive TTYs.
 RUNNER_PY_SOURCE = """#!/usr/bin/env python3
-import sys, os, subprocess, signal
+import datetime, os, signal, subprocess, sys, time
 
 pid_file = sys.argv[1]
 cmd = sys.argv[2]
 log_file = sys.argv[3]
 is_terminal = len(sys.argv) > 4 and sys.argv[4] == '1'
 
-with open(pid_file, 'w') as f:
-    f.write(str(os.getpid()))
+my_pid = str(os.getpid())
+os.makedirs(os.path.dirname(os.path.abspath(pid_file)), exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
 
-lf = None if is_terminal else open(log_file, 'w')
+with open(pid_file, 'w', encoding='utf-8') as f:
+    f.write(my_pid)
+
+try:
+    if os.path.exists(log_file) and os.path.getsize(log_file) > 1024 * 1024:
+        with open(log_file, 'rb') as rf:
+            rf.seek(-256 * 1024, os.SEEK_END)
+            tail = rf.read()
+        with open(log_file, 'wb') as wf:
+            wf.write(tail)
+except OSError:
+    pass
+
+ts_start = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+lf = open(log_file, 'a', encoding='utf-8', buffering=1)
+lf.write(f"\\n=== [{ts_start}] START: {cmd} ===\\n")
+lf.flush()
+
 proc = subprocess.Popen(
-    cmd, shell=True, preexec_fn=os.setsid,
+    cmd, shell=True, start_new_session=True,
     stdout=(None if is_terminal else lf),
     stderr=(None if is_terminal else subprocess.STDOUT),
 )
 
-def handler(signum, frame):
-    os.killpg(proc.pid, signal.SIGKILL)
-    sys.exit(0)
+stop_signal = None
+kill_deadline = None
 
-signal.signal(signal.SIGTERM, handler)
-proc.wait()
-if lf:
-    lf.close()
+def cleanup_pid():
+    try:
+        if os.path.exists(pid_file):
+            with open(pid_file, 'r', encoding='utf-8') as pf:
+                if pf.read().strip() == my_pid:
+                    os.remove(pid_file)
+    except OSError:
+        pass
+
+def handle_stop(signum, frame):
+    global stop_signal, kill_deadline
+    if stop_signal is None:
+        stop_signal = signum
+        kill_deadline = time.monotonic() + 1.5
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+signal.signal(signal.SIGHUP, handle_stop)
+
+rc = 0
+try:
+    while True:
+        try:
+            rc = proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if kill_deadline is not None and time.monotonic() >= kill_deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                rc = proc.wait()
+                break
+    ts_end = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    if stop_signal is not None:
+        lf.write(f"=== [{ts_end}] STOPPED (signal {stop_signal}, exit {rc}) ===\\n")
+    else:
+        lf.write(f"=== [{ts_end}] EXIT ({rc}) ===\\n")
+finally:
+    try:
+        lf.close()
+    except Exception:
+        pass
+    cleanup_pid()
+sys.exit(0 if stop_signal is not None else rc)
 """
+
+
+_INTERPRETER_NAMES = frozenset({"bash", "sh", "zsh", "dash", "python", "python3", "perl", "ruby", "node"})
+_NON_MATCHABLE_BINS = frozenset({"bash", "sh", "zsh", "dash", "env", "true", "false", "sleep"})
+
+
+def detect_terminal_emulator():
+    """Return the best installed terminal emulator binary on X11 or Wayland."""
+    for candidate in ("gnome-terminal", "ptyxis", "kgx", "x-terminal-emulator", "xfce4-terminal", "konsole", "kitty", "alacritty", "xterm"):
+        if shutil.which(candidate):
+            return candidate
+    return "gnome-terminal"
+
+
+def parse_ps_table(ps_output):
+    """Parse `ps -eo pid,ppid,%cpu,rss,args=` into (procs_by_pid, children_by_ppid)."""
+    procs_by_pid = {}
+    children_by_ppid = {}
+    for line in (ps_output or "").splitlines():
+        parts = line.strip().split(maxsplit=4)
+        if len(parts) < 5:
+            continue
+        pid, ppid, cpu_s, rss_s, args = parts[0], parts[1], parts[2], parts[3], parts[4]
+        if not pid.isdigit():
+            continue
+        try:
+            cpu = float(cpu_s)
+        except ValueError:
+            cpu = 0.0
+        try:
+            rss = float(rss_s)
+        except ValueError:
+            rss = 0.0
+        procs_by_pid[pid] = {"ppid": ppid, "cpu": cpu, "rss": rss, "args": args}
+        children_by_ppid.setdefault(ppid, []).append(pid)
+    return procs_by_pid, children_by_ppid
+
+
+def compute_tree_usage(root_pid, procs_by_pid, children_by_ppid):
+    """Recursively sum CPU% and RSS across root_pid and all descendant processes."""
+    total_cpu = 0.0
+    total_rss_kb = 0.0
+    visited = set()
+    queue = [str(root_pid)]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        info = procs_by_pid.get(cur)
+        if info:
+            total_cpu += info.get("cpu", 0.0)
+            total_rss_kb += info.get("rss", 0.0)
+        for child in children_by_ppid.get(cur, ()):
+            if child not in visited:
+                queue.append(child)
+
+    if total_cpu > 0 or total_rss_kb > 0:
+        mb = total_rss_kb / 1024.0
+        if mb >= 1024.0:
+            return f"[{root_pid}] {mb / 1024.0:.1f}GB | %{total_cpu:.1f}"
+        return f"[{root_pid}] {mb:.0f}MB | %{total_cpu:.1f}"
+    return f"[{root_pid}]"
+
+
+def _strip_env_tokens(tokens):
+    idx = 0
+    if idx < len(tokens) and os.path.basename(tokens[idx]) == "env":
+        idx += 1
+        while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+            idx += 1
+    else:
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+            idx += 1
+    return tokens[idx:]
+
+
+def extract_target_executable(cmd):
+    """Return (executable_token, script_arg_or_None) for accurate process matching."""
+    if not cmd:
+        return "", None
+    clean_cmd = re.sub(r"%[fFuUdDnNickvm]", "", cmd).strip()
+    if not clean_cmd:
+        return "", None
+    try:
+        tokens = shlex.split(clean_cmd)
+    except ValueError:
+        tokens = clean_cmd.split()
+    tokens = _strip_env_tokens(tokens)
+    if not tokens:
+        return "", None
+
+    first_base = os.path.basename(tokens[0])
+    if first_base in ("gnome-terminal", "ptyxis", "kgx") and "--" in tokens:
+        sep = tokens.index("--")
+        tokens = _strip_env_tokens(tokens[sep + 1:])
+    elif first_base in ("x-terminal-emulator", "xfce4-terminal", "xterm") and "-e" in tokens:
+        sep = tokens.index("-e")
+        rest = tokens[sep + 1:]
+        if len(rest) == 1:
+            try:
+                tokens = _strip_env_tokens(shlex.split(rest[0]))
+            except ValueError:
+                tokens = rest[0].split()
+        else:
+            tokens = _strip_env_tokens(rest)
+
+    if not tokens:
+        return "", None
+
+    exe = tokens[0]
+    exe_base = os.path.basename(exe)
+    if "runner.py" in exe_base:
+        return "", None
+
+    if exe_base in _INTERPRETER_NAMES:
+        for i, arg in enumerate(tokens[1:], start=1):
+            if arg in ("-c", "-m"):
+                return "", None
+            if not arg.startswith("-"):
+                return exe, arg
+        return "", None
+
+    if exe_base in _NON_MATCHABLE_BINS:
+        return "", None
+    return exe, None
+
+
+def find_running_app_pid(filename, cmd, procs_by_pid, scripts_dir=None, self_pid=None):
+    """Locate the running PID for an autostart entry via PID file first, then exact argv match."""
+    scripts_dir = scripts_dir or CUSTOM_SCRIPTS_DIR
+    if self_pid is None:
+        self_pid = str(os.getpid())
+
+    if filename:
+        pid_file = os.path.join(scripts_dir, "pids", f"{filename}.pid")
+        if os.path.exists(pid_file):
+            try:
+                with open(pid_file, "r", encoding="utf-8") as f:
+                    pid = f.read().strip()
+                if pid in procs_by_pid:
+                    args = procs_by_pid[pid]["args"]
+                    if "runner.py" in args and filename in args:
+                        return pid
+            except OSError:
+                pass
+
+    exe, script_arg = extract_target_executable(cmd)
+    if not exe:
+        return None
+    exe_base = os.path.basename(exe)
+
+    for pid, info in procs_by_pid.items():
+        if pid == self_pid:
+            continue
+        raw_args = info.get("args", "")
+        if not raw_args or "runner.py" in raw_args:
+            continue
+        try:
+            ptokens = shlex.split(raw_args)
+        except ValueError:
+            ptokens = raw_args.split()
+        ptokens = _strip_env_tokens(ptokens)
+        if not ptokens:
+            continue
+
+        p_exe = ptokens[0]
+        p_base = os.path.basename(p_exe)
+
+        if script_arg is not None:
+            if p_base != exe_base and not (exe_base.startswith("python") and p_base.startswith("python")):
+                continue
+            if script_arg in ptokens[1:]:
+                return pid
+            if "/" in script_arg and any(os.path.abspath(t) == os.path.abspath(script_arg) for t in ptokens[1:] if "/" in t):
+                return pid
+        else:
+            if "/" in exe:
+                if p_exe == exe or p_base == exe_base:
+                    return pid
+            else:
+                if p_base == exe_base:
+                    return pid
+    return None
+
+
+def stop_app_process(filename, cmd, procs_by_pid=None, scripts_dir=None, pid_file_override=None):
+    """Safely stop a running startup item: verified PID file first, exact-match SIGTERM fallback."""
+    scripts_dir = scripts_dir or CUSTOM_SCRIPTS_DIR
+    pid_file = pid_file_override or os.path.join(scripts_dir, "pids", f"{filename}.pid")
+
+    if os.path.exists(pid_file):
+        try:
+            with open(pid_file, "r", encoding="utf-8") as f:
+                pid_str = f.read().strip()
+            if pid_str.isdigit():
+                os.kill(int(pid_str), signal.SIGTERM)
+                return True
+        except ProcessLookupError:
+            try:
+                os.remove(pid_file)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    if procs_by_pid is None:
+        try:
+            res = subprocess.run(["ps", "-eo", "pid,ppid,%cpu,rss,args="], stdout=subprocess.PIPE, text=True, timeout=3)
+            procs_by_pid, _ = parse_ps_table(res.stdout)
+        except Exception:
+            procs_by_pid = {}
+
+    matched_pid = find_running_app_pid(filename, cmd, procs_by_pid, scripts_dir=scripts_dir)
+    if matched_pid and matched_pid.isdigit():
+        try:
+            os.kill(int(matched_pid), signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def generate_unique_desktop_filename(name, autostart_dir=None, sys_autostart_dir=None):
@@ -2144,7 +2432,7 @@ class AutostartManager(Gtk.Window):
 
         if terminal and term_size == "minimize":
             wrapper_path = os.path.join(CUSTOM_SCRIPTS_DIR, "minimize_wrapper.sh")
-            base_cmd = f"{shlex.quote(wrapper_path)} 'MINIMIZE_{safe_name}' {cmd}"
+            base_cmd = f"{shlex.quote(wrapper_path)} 'MINIMIZE_{safe_name}' bash -c {shlex.quote(cmd)}"
         else:
             base_cmd = cmd
 
